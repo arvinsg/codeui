@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <title>Arvin</title>
+  <style>
+    rect { fill: #2d343c; }
+    path { fill: #f5f6f7; }
+    @media (prefers-color-scheme: dark) {
+      rect { fill: #dce2e8; }
+      path { fill: #262c33; }
+    }
+  </style>
+  <rect width="32" height="32" rx="9" />
+  <path d="M7.4 23.5 14 9.1Q14.5 8 15.7 8H18.2L11.1 23.5Z M19.2 10.5 25 23.5H21.2L19.7 20H14.4L15.8 17H18.4L17.3 14.6Z" />
+</svg>

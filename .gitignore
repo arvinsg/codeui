@@ -1,0 +1,25 @@
+node_modules/
+dist/
+dist-server/
+.env
+*.log
+.DS_Store
+playwright-report/
+test-results/
+coverage/
+.dev-data/
+docs/
+
+# Ignore local hidden files and directories, except public templates.
+.*
+!.gitignore
+!.env.example
+
+# Local credentials and runtime data.
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.sqlite
+*.sqlite3

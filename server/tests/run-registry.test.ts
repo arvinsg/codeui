@@ -1,0 +1,64 @@
+import { describe, expect, it } from 'vitest';
+import { RunRegistry } from '../run-registry.js';
+
+describe('RunRegistry', () => {
+  it('sequences and replays events without allowing concurrent runs', () => {
+    const registry = new RunRegistry();
+    const run = registry.start('session-1');
+    expect(() => registry.start('session-1')).toThrow(/已有任务/);
+    registry.emit(run, 'run.started', { profile: '日常模型', effort: 'default' });
+    registry.emit(run, 'run.finished', { success: true });
+    expect(registry.replay('session-1', 1).events.map(event => event.seq)).toEqual([2]);
+    expect(registry.snapshot('session-1')).toMatchObject({ lastSeq: 2 });
+  });
+
+  it('bridges permission decisions and emits their resolution', async () => {
+    const registry = new RunRegistry();
+    const run = registry.start('session-1');
+    const pending = registry.requestPermission(run, 'tool-1', 'Bash', { command: 'pwd' });
+    const request = run.pending.values().next().value!.request;
+    expect(registry.respond('session-1', request.requestId, { allow: true })).toBe(true);
+    await expect(pending).resolves.toEqual({ allow: true });
+    expect(run.pending.size).toBe(0);
+    expect(run.events.at(-1)).toMatchObject({ type: 'permission.resolved', payload: { allow: true } });
+  });
+
+  it('emits only one terminal event', () => {
+    const registry = new RunRegistry();
+    const run = registry.start('session-1');
+    registry.finish(run, true);
+    registry.finish(run, false, 'late error');
+    expect(run.events.filter(event => event.type === 'run.finished')).toHaveLength(1);
+    expect(run.isRunning).toBe(false);
+  });
+
+  it('prevents runs from racing asynchronous fork or deletion operations', () => {
+    const registry = new RunRegistry();
+    const release = registry.reserveIdleSession('session-1');
+    expect(registry.isBusy('session-1')).toBe(true);
+    expect(() => registry.start('session-1')).toThrow('Fork 或删除');
+    expect(() => registry.reserveIdleSession('session-1')).toThrow('处理中');
+    release();
+    const run = registry.start('session-1');
+    expect(() => registry.reserveIdleSession('session-1')).toThrow('处理中');
+    registry.finish(run, true);
+    expect(registry.isBusy('session-1')).toBe(false);
+  });
+
+  it('keeps authoritative messages and permissions when the event buffer overflows', async () => {
+    const registry = new RunRegistry();
+    const run = registry.start('session-1');
+    registry.emit(run, 'message.start', { message: { id: 'message-1', sessionId: run.sessionId, role: 'assistant', createdAt: '', blocks: [{ id: 'text', kind: 'text', text: '' }] } });
+    const permission = registry.requestPermission(run, 'tool-1', 'Bash', { command: 'pwd' });
+    for (let index = 0; index < 5005; index += 1) registry.emit(run, 'block.delta', { messageId: 'message-1', blockId: 'text', delta: 'x' });
+    expect(registry.replay(run.sessionId, 0).needsReset).toBe(true);
+    const snapshot = registry.snapshot(run.sessionId)!;
+    expect(snapshot.messages?.[0].blocks[0]).toMatchObject({ text: 'x'.repeat(5005) });
+    expect(snapshot.permissions).toHaveLength(1);
+    expect(registry.replay(run.sessionId, snapshot.lastSeq).needsReset).toBe(false);
+    expect(registry.listRunning()[0].sessionId).toBe('session-1');
+    registry.finish(run, false, 'failed');
+    await expect(permission).resolves.toMatchObject({ allow: false });
+    expect(registry.snapshot(run.sessionId)).toMatchObject({ permissions: [], error: 'failed', isRunning: false });
+  });
+});
