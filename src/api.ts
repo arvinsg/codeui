@@ -1,7 +1,8 @@
 import type { AgentCheck, ProfileInput, ModelProfile, DisplayMessage, Project, ProjectPreferences, PromptHistoryItem, RunSnapshot, SessionSummary, SessionPreferencesInput, SettingsInput, SettingsView } from '../shared/types';
 import { notifyAuthenticationRequired } from './auth-events';
+import type { InstanceIdentity } from '../shared/types';
 
-export type AuthStatus = { enabled: boolean; authenticated: boolean; expiresAt: number | null };
+export type AuthStatus = { enabled: boolean; authenticated: boolean; expiresAt: number | null; instance?: InstanceIdentity };
 
 const backendMismatch = (url: string) => new Error(`当前后端未提供 ${url.split('?')[0]} 接口，可能仍在运行旧版本。请停止并重新启动后端，再刷新页面；模型配置读取 Arvin 的 config.json，仅重新构建前端不会更新运行中的后端。`);
 

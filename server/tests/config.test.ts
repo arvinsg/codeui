@@ -1,11 +1,35 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { hostname } from 'node:os';
 
 beforeEach(() => {
   vi.resetModules();
-  for (const name of ['ARVINUI_HOST', 'ARVINUI_PORT', 'ARVINUI_WEB_PORT', 'ARVINUI_PUBLIC_ORIGIN']) vi.stubEnv(name, undefined);
+  for (const name of ['ARVINUI_HOST', 'ARVINUI_PORT', 'ARVINUI_WEB_PORT', 'ARVINUI_PUBLIC_ORIGIN', 'ARVINUI_INSTANCE_NAME']) vi.stubEnv(name, undefined);
 });
 
 afterEach(() => { vi.unstubAllEnvs(); vi.resetModules(); });
+
+describe('instance identity', () => {
+  it('uses the server hostname when no display name is configured', async () => {
+    expect((await import('../config.js')).config.instance).toEqual({ name: hostname(), kind: 'local' });
+  });
+
+  it('uses a trimmed deployment name and identifies remote listening', async () => {
+    vi.stubEnv('ARVINUI_INSTANCE_NAME', '  zero  ');
+    vi.stubEnv('ARVINUI_HOST', '10.0.0.10');
+    expect((await import('../config.js')).config.instance).toEqual({ name: 'zero', kind: 'server' });
+  });
+
+  it('keeps the deployment name behind a proxy instead of using the browser address', async () => {
+    vi.stubEnv('ARVINUI_INSTANCE_NAME', 'dev');
+    vi.stubEnv('ARVINUI_PUBLIC_ORIGIN', 'https://arvin.example');
+    expect((await import('../config.js')).config.instance).toEqual({ name: 'dev', kind: 'server' });
+  });
+
+  it.each(['invalid\nname', 'invalid\u007fname', 'name'.repeat(17)])('rejects invalid display names %j', async name => {
+    vi.stubEnv('ARVINUI_INSTANCE_NAME', name);
+    await expect(import('../config.js')).rejects.toThrow('ARVINUI_INSTANCE_NAME');
+  });
+});
 
 describe('server ports', () => {
   it('uses defaults and accepts a custom production port', async () => {

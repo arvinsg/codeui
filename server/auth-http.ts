@@ -1,5 +1,6 @@
 import express from 'express';
 import { AuthError, type AuthService } from './auth.js';
+import type { InstanceIdentity } from '../shared/types.js';
 
 function failure(response: express.Response, error: unknown): void {
   const failure = error instanceof AuthError ? error : new AuthError('访问验证暂时不可用', 503, 'AUTH_UNAVAILABLE');
@@ -13,19 +14,19 @@ function trustedWrite(request: express.Request, response: express.Response): boo
   return false;
 }
 
-export function installAuthentication(app: express.Express, auth: AuthService, secure: boolean, closeUnauthorizedSockets: () => void): void {
+export function installAuthentication(app: express.Express, auth: AuthService, secure: boolean, closeUnauthorizedSockets: () => void, instance: InstanceIdentity): void {
   app.use('/api', (_request, response, next) => { response.setHeader('Cache-Control', 'no-store'); next(); });
   const router = express.Router();
   router.use(express.json({ limit: '4kb' }));
   router.get('/status', (request, response) => {
-    try { response.json(auth.status(request.headers.cookie)); } catch (error) { failure(response, error); }
+    try { response.json({ ...auth.status(request.headers.cookie), instance }); } catch (error) { failure(response, error); }
   });
   router.post('/login', (request, response) => {
     if (!trustedWrite(request, response)) return;
     try {
       const session = auth.login(request.body?.token, request.socket.remoteAddress || 'unknown', request.headers.cookie);
       response.setHeader('Set-Cookie', auth.cookie(session.token, session.expiresAt, secure));
-      response.json({ enabled: true, authenticated: true, expiresAt: session.expiresAt });
+      response.json({ enabled: true, authenticated: true, expiresAt: session.expiresAt, instance });
       closeUnauthorizedSockets();
     } catch (error) { failure(response, error); }
   });

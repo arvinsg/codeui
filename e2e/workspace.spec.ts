@@ -46,7 +46,7 @@ async function workspace(page: Page, options: { url?: string; rejectSend?: boole
     const request = route.request();
     const pathname = new URL(request.url()).pathname;
     let body: unknown = {};
-    if (pathname === '/api/auth/status') body = { enabled: false, authenticated: true, expiresAt: null };
+    if (pathname === '/api/auth/status') body = { enabled: false, authenticated: true, expiresAt: null, instance: { name: 'dev', kind: 'server' } };
     else if (pathname === '/api/storage') body = { configurationPath: '/home/test/.arvinui/config.json', statePath: '/home/test/.arvinui/state.json', transcriptDirectory: '/home/test/.claude/projects', agentDirectory: '/home/test/.arvinui/agents', dailyDirectory: '/home/test/.arvinui/daily' };
     else if (pathname === '/api/profiles') {
       if (request.method() === 'POST') {
@@ -198,6 +198,7 @@ async function startReviewTurn(page: Page, fixture: Awaited<ReturnType<typeof wo
 test('conversation streaming preserves code and table DOM, scroll and copy feedback', async ({ page }) => {
   const fixture = await workspace(page);
   await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  await expect(page).toHaveTitle('[dev] 梳理会话与流式消息流程');
   const emit = await startReviewTurn(page, fixture);
   await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => undefined } }));
   const code = Array.from({ length: 50 }, (_, index) => `const value${index} = "${'readable source '.repeat(14)}";`).join('\n');
@@ -677,8 +678,9 @@ test('brand and navigation icons stay legible in light, dark and mobile layouts'
   await expect(mark).toHaveAttribute('aria-hidden', 'true');
   await expect(mark.locator('rect')).toHaveCSS('fill', 'rgb(45, 52, 60)');
   await expect(mark.locator('path')).toHaveCSS('fill', 'rgb(245, 246, 247)');
-  await expect(page.locator('.brand')).toHaveText('Arvin');
-  await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', '/favicon.svg?v=2');
+  await expect(page.locator('.brand strong')).toHaveText('Arvin');
+  await expect(page.locator('.brand .instance-badge')).toHaveText('dev');
+  await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', /^data:image\/svg\+xml,/);
   await expect(page.getByRole('button', { name: '新建对话', exact: true }).locator('svg')).toHaveCount(1);
   await expect(page.locator('.new-session-button svg')).toHaveCSS('stroke-width', '1.75px');
   await expect(page.getByRole('tab', { name: '日常', exact: true }).locator('.lucide-messages-square')).toHaveCount(1);

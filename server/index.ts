@@ -66,7 +66,7 @@ app.use('/api', (req, res, next) => {
   }
   next();
 });
-installAuthentication(app, auth, Boolean(config.publicOrigin), closeUnauthorizedSockets);
+installAuthentication(app, auth, Boolean(config.publicOrigin), closeUnauthorizedSockets, config.instance);
 app.use(express.json({ limit: '1mb' }));
 
 const toSessionSummary = (session: SessionRecord) => configuration.summary(session);

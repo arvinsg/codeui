@@ -1,6 +1,7 @@
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { isIP } from 'node:net';
 import path from 'node:path';
+import type { InstanceIdentity } from '../shared/types.js';
 
 const readPort = (name: string, fallback: number): number => {
   const value = process.env[name] ?? String(fallback);
@@ -19,12 +20,16 @@ const port = readPort('ARVINUI_PORT', 4310);
 const authority = `${isIP(host) === 6 ? `[${host}]` : host}:${port}`;
 const listenOrigin = new URL(`http://${authority}`).origin;
 const publicOrigin = process.env.ARVINUI_PUBLIC_ORIGIN?.trim();
+const instanceName = process.env.ARVINUI_INSTANCE_NAME?.trim();
+if (instanceName && (Array.from(instanceName).length > 64 || /[\u0000-\u001f\u007f]/.test(instanceName))) throw new Error('ARVINUI_INSTANCE_NAME 最多 64 个字符，不能包含控制字符');
+const instance: InstanceIdentity = { name: instanceName || hostname(), kind: remoteAccess || publicOrigin ? 'server' : 'local' };
 if (publicOrigin) {
   const parsed = new URL(publicOrigin);
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('ARVINUI_PUBLIC_ORIGIN 必须为不含路径或凭据的 HTTPS 来源');
 }
 
 export const config = {
+  instance,
   host,
   listenOrigin,
   remoteAccess,

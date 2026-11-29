@@ -4,6 +4,8 @@ import { api, type AuthStatus } from '../api';
 import { AUTH_REQUIRED_EVENT } from '../auth-events';
 import { useTheme } from '../useTheme';
 import { BrandMark } from './BrandMark';
+import { InstanceBadge, InstanceProvider, useInstanceTitle } from './InstanceIdentity';
+import type { InstanceIdentity } from '../../shared/types';
 import '../styles/auth.css';
 
 const AuthContext = createContext<{ enabled: boolean; expiresAt: number | null; busy: boolean; logout: () => Promise<void> } | null>(null);
@@ -14,6 +16,7 @@ const validated = (status: AuthStatus): AuthStatus => {
 
 export function AuthGate({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus | null>(null);
+  const [instance, setInstance] = useState<InstanceIdentity | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -27,7 +30,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
       const request = ++generation.current;
       try {
         const result = validated(await api.authStatus());
-        if (active && request === generation.current) { setStatus(result); setError(''); }
+        if (active && request === generation.current) { setStatus(result); setInstance(result.instance || null); setError(''); }
       } catch (cause) {
         if (active && request === generation.current) setError(cause instanceof Error ? cause.message : '无法验证访问权限');
       }
@@ -60,7 +63,11 @@ export function AuthGate({ children }: { children: ReactNode }) {
     generation.current += 1;
     setBusy(true);
     setError('');
-    try { setStatus(validated(await api.login(token))); }
+    try {
+      const result = validated(await api.login(token));
+      setStatus(result);
+      setInstance(result.instance || null);
+    }
     catch (cause) { setError(cause instanceof Error ? cause.message : '登录失败'); }
     finally { submitting.current = false; setBusy(false); }
   };
@@ -74,15 +81,15 @@ export function AuthGate({ children }: { children: ReactNode }) {
     finally { submitting.current = false; setBusy(false); }
   };
 
-  if (!status?.authenticated) return <LoginScreen checking={status === null} busy={busy} error={error} onLogin={login} onRetry={() => { setError(''); setRetry(value => value + 1); }} />;
-  return <AuthContext.Provider value={{ enabled: status.enabled, expiresAt: status.expiresAt, busy, logout }}>
+  return <InstanceProvider instance={instance}>{!status?.authenticated ? <LoginScreen checking={status === null} busy={busy} error={error} onLogin={login} onRetry={() => { setError(''); setRetry(value => value + 1); }} /> : <AuthContext.Provider value={{ enabled: status.enabled, expiresAt: status.expiresAt, busy, logout }}>
     {children}
     {error && <div className="auth-notice" role="alert"><span>{error}</span><button className="button secondary" onClick={() => setError('')}>关闭提示</button></div>}
-  </AuthContext.Provider>;
+  </AuthContext.Provider>}</InstanceProvider>;
 }
 
 function LoginScreen({ checking, busy, error, onLogin, onRetry }: { checking: boolean; busy: boolean; error: string; onLogin: (token: string) => Promise<void>; onRetry: () => void }) {
   useTheme();
+  useInstanceTitle(checking ? '连接 Arvin' : '登录 Arvin');
   const [token, setToken] = useState('');
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -92,7 +99,7 @@ function LoginScreen({ checking, busy, error, onLogin, onRetry }: { checking: bo
     void onLogin(value);
   };
   return <main className="auth-page"><section className="auth-card" aria-labelledby="auth-title">
-    <BrandMark size={44} />
+    <div className="auth-brand-row"><BrandMark size={44} /><InstanceBadge /></div>
     <h1 id="auth-title">{checking ? '连接 Arvin' : '登录 Arvin'}</h1>
     <p className="auth-description">{checking ? '正在验证工作台访问权限' : '此工作台已启用访问保护，请输入访问 Token。'}</p>
     {checking ? error ? <button className="button secondary auth-submit" onClick={onRetry}>重新连接</button> : <div className="auth-loading" role="status"><LoaderCircle className="spin" size={20} />正在连接…</div> : <form onSubmit={submit}>

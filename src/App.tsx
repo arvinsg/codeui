@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, BookOpen, Code2, FilePenLine, Folder, Lightbulb, Menu, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, ScanSearch, ShieldCheck, Terminal, WifiOff } from 'lucide-react';
 import { BrandMark } from './components/BrandMark';
+import { InstanceBadge, useInstanceTitle } from './components/InstanceIdentity';
 import { api } from './api';
 import { ChatView } from './components/ChatView';
 import type { ChatScrollPositions } from './components/useChatScroll';
@@ -102,6 +103,7 @@ export default function App() {
   const selectedProject = scope === 'project' ? projects.find(project => project.id === (savedSession?.projectId || projectId)) || null : null;
   const newConversation = isLocalDraft(sessionId);
   const selectedSession = newConversation && (scope === 'daily' || selectedProject) ? draftSession(selectedProject, draftDefaults[sessionId!]) : savedSession;
+  useInstanceTitle(selectedSession?.title || selectedProject?.name || (scope === 'daily' ? '日常会话' : 'Arvin UI'));
 
   useEffect(() => {
     if (initialized.current) {
@@ -433,10 +435,10 @@ export default function App() {
         <header className="topbar">
           <button type="button" className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="打开侧栏"><Menu size={19} /></button>
           <button type="button" className="icon-button desktop-sidebar-toggle" onClick={() => setSidebarCollapsed(value => !value)} aria-label={sidebarCollapsed ? '展开侧栏' : '收起侧栏'}>{sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button>
-          <div className="topbar-title"><strong>{selectedSession?.title || selectedProject?.name || (scope === 'daily' ? '日常会话' : 'Arvin UI')}</strong><span title={selectedProject?.path}>{scope === 'daily' ? <MessageSquare size={12} /> : <Folder size={12} />}{scope === 'daily' ? '日常 · 无工具' : selectedProject?.name || '本地工作空间'}<span className="breadcrumb-divider">/</span>{displayedEngine === 'antigravity' ? 'Antigravity' : 'Claude Code'}</span></div>
-          <div className="topbar-actions">{chat.view.running && <span className="running-badge"><span />运行中</span>}<ThemeMenu preference={theme.preference} onChange={theme.setPreference} /></div>
+          <div className="topbar-title"><strong>{selectedSession?.title || selectedProject?.name || (scope === 'daily' ? '日常会话' : 'Arvin UI')}</strong><span title={selectedProject?.path}>{scope === 'daily' ? <MessageSquare size={12} /> : <Folder size={12} />}{scope === 'daily' ? '日常 · 无工具' : selectedProject?.name || '工作空间'}<span className="breadcrumb-divider">/</span>{displayedEngine === 'antigravity' ? 'Antigravity' : 'Claude Code'}</span></div>
+          <div className="topbar-actions"><InstanceBadge className="instance-topbar" />{chat.view.running && <span className="running-badge"><span />运行中</span>}<ThemeMenu preference={theme.preference} onChange={theme.setPreference} /></div>
         </header>
-        {!chat.connected && <div className="connection-banner" role="status"><WifiOff size={14} />正在连接本地服务 · 草稿会保留，任务不会自动重发</div>}
+        {!chat.connected && <div className="connection-banner" role="status"><WifiOff size={14} />正在连接工作台服务 · 草稿会保留，任务不会自动重发</div>}
         {(appError || chat.error) && <div className="error-banner" role="alert">{appError || chat.error}<button type="button" onClick={() => { setAppError(''); chat.clearError(); }} aria-label="关闭错误">×</button></div>}
         {chat.sendNotice && <div className="send-status-banner" role="status"><span>{chat.sendNotice.message}</span><button type="button" disabled={chat.checkingSend || !chat.connected} onClick={chat.checkSendStatus}>{chat.checkingSend ? '正在核对…' : '检查发送状态'}</button></div>}
         {selectedSession ? (
@@ -447,7 +449,7 @@ export default function App() {
               {renderComposer()}
             </div>
           </>
-        ) : <div className="welcome-panel"><BrandMark size={56} className="welcome-brand" /><span className="workspace-eyebrow">LOCAL FIRST · CLAUDE CODE</span><h1>{scope === 'daily' ? '随时聊，不必先选项目。' : selectedProject ? `在 ${selectedProject.name} 中开始构建` : '你的项目，你的模型，你的工作台。'}</h1><p>{scope === 'daily' ? '日常问答与项目工作分开保存。此空间不提供文件、命令和联网工具。' : selectedProject ? '对话、代码和工具调用，集中在一个专注的空间。沿用你的 CLI 模型与环境配置。' : '连接本地项目，沿用 Claude Code 的模型、环境变量和权限配置。'}</p><button type="button" className="button primary welcome-action" disabled={creating} onClick={() => selectedProject || scope === 'daily' ? void createSession() : setProjectDialog(true)}><Plus size={16} />{selectedProject || scope === 'daily' ? '新建对话' : '导入项目'}</button><div className="welcome-footnote">本机运行 · 模型请求发往你配置的服务商</div></div>}
+        ) : <div className="welcome-panel"><BrandMark size={56} className="welcome-brand" /><span className="workspace-eyebrow">LOCAL FIRST · CLAUDE CODE</span><h1>{scope === 'daily' ? '随时聊，不必先选项目。' : selectedProject ? `在 ${selectedProject.name} 中开始构建` : '你的项目，你的模型，你的工作台。'}</h1><p>{scope === 'daily' ? '日常问答与项目工作分开保存。此空间不提供文件、命令和联网工具。' : selectedProject ? '对话、代码和工具调用，集中在一个专注的空间。沿用你的 CLI 模型与环境配置。' : '连接本地项目，沿用 Claude Code 的模型、环境变量和权限配置。'}</p><button type="button" className="button primary welcome-action" disabled={creating} onClick={() => selectedProject || scope === 'daily' ? void createSession() : setProjectDialog(true)}><Plus size={16} />{selectedProject || scope === 'daily' ? '新建对话' : '导入项目'}</button><div className="welcome-footnote">在服务所在机器运行 · 模型请求发往你配置的服务商</div></div>}
       </main>
       {projectDialog && <ProjectDialog onClose={() => setProjectDialog(false)} onImport={importProject} />}
       {engineSwitch && <EngineSwitchDialog profile={engineSwitch} onClose={() => setEngineSwitch(null)} onConfirm={switchEngine} />}

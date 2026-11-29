@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, History, MessagesSquare, PanelLeftClose, Pin, RefreshCw, Search, Settings2, SquarePen, X } from 'lucide-react';
 import { BrandMark } from './BrandMark';
+import { InstanceBadge } from './InstanceIdentity';
 import { LogoutButton } from './AuthGate';
 import { SessionActionButtons, type SessionAction } from './SessionActionButtons';
 import { ProjectActions, type ProjectAction } from './ProjectActions';
@@ -48,7 +49,7 @@ export function Sidebar({ projects, sessions, selectedProjectId, selectedSession
 
   return (
     <aside className="sidebar">
-      <div className="brand-row"><div className="brand"><BrandMark /><strong>Arvin</strong></div><button type="button" className="icon-button desktop-only" onClick={onCollapse} aria-label="收起侧栏"><PanelLeftClose size={17} /></button><button type="button" className="icon-button mobile-only" onClick={onClose} aria-label="关闭侧栏"><X size={18} /></button></div>
+      <div className="brand-row"><div className="brand"><BrandMark /><strong>Arvin</strong><InstanceBadge /></div><button type="button" className="icon-button desktop-only" onClick={onCollapse} aria-label="收起侧栏"><PanelLeftClose size={17} /></button><button type="button" className="icon-button mobile-only" onClick={onClose} aria-label="关闭侧栏"><X size={18} /></button></div>
       <div className="workspace-tabs" role="tablist" aria-label="工作区类型"><button type="button" role="tab" aria-selected={scope === 'daily'} onClick={() => { setQuery(''); onScopeChange?.('daily'); }}><MessagesSquare size={14} />日常</button><button type="button" role="tab" aria-selected={scope === 'project'} onClick={() => { setQuery(''); onScopeChange?.('project'); }}><Folder size={14} />项目</button></div>
       <button type="button" className="new-session-button" disabled={(scope === 'project' && !selectedProjectId) || creating} onClick={onNewSession}><SquarePen size={16} />{creating ? '正在新建…' : scope === 'daily' ? '新建日常会话' : '新建对话'}</button>
       <button type="button" className="history-button" aria-label="历史会话" onClick={onOpenHistory}><History size={15} />历史会话<kbd>⌘ / Ctrl K</kbd></button>

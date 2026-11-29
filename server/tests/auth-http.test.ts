@@ -26,7 +26,7 @@ async function start(publicOrigin = '', enabled = true, host = '127.0.0.1'): Pro
   let output = '';
   const child = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
     cwd: process.cwd(),
-    env: { ...process.env, HOME: directory, ARVINUI_HOME: directory, ARVINUI_HOST: host, ARVINUI_PORT: String(port), ARVINUI_WEB_PORT: String(port), ARVINUI_PUBLIC_ORIGIN: publicOrigin, CLAUDE_CONFIG_DIR: path.join(directory, 'claude'), CLAUDE_CLI_PATH: executable },
+    env: { ...process.env, HOME: directory, ARVINUI_HOME: directory, ARVINUI_HOST: host, ARVINUI_PORT: String(port), ARVINUI_WEB_PORT: String(port), ARVINUI_PUBLIC_ORIGIN: publicOrigin, ARVINUI_INSTANCE_NAME: 'test-instance', CLAUDE_CONFIG_DIR: path.join(directory, 'claude'), CLAUDE_CLI_PATH: executable },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout?.on('data', chunk => { output += String(chunk); });
@@ -80,7 +80,7 @@ describe('HTTP and WebSocket token authentication', () => {
   it('keeps only authentication status public and protects every workspace API', async () => {
     const status = await fetch(fixture.origin + '/api/auth/status');
     expect(status.headers.get('cache-control')).toBe('no-store');
-    expect(await status.json()).toEqual({ enabled: true, authenticated: false, expiresAt: null });
+    expect(await status.json()).toEqual({ enabled: true, authenticated: false, expiresAt: null, instance: { name: 'test-instance', kind: 'local' } });
     for (const endpoint of ['/api/profiles', '/api/projects', '/api/sessions', '/api/runs', '/api/storage', '/api/health', '/api/missing']) {
       const response = await fetch(fixture.origin + endpoint);
       expect(response.status).toBe(401);
@@ -103,6 +103,8 @@ describe('HTTP and WebSocket token authentication', () => {
     expect(response.headers.get('set-cookie')).toContain('HttpOnly; SameSite=Strict; Max-Age=');
     expect(response.headers.get('set-cookie')).not.toContain(token);
     expect(await response.text()).not.toContain(token);
+    const status = await fetch(fixture.origin + '/api/auth/status', { headers: { Cookie: cookie } });
+    expect(await status.json()).toMatchObject({ instance: { name: 'test-instance', kind: 'local' } });
     const profiles = await fetch(fixture.origin + '/api/profiles', { headers: { Cookie: cookie } });
     expect(profiles.status).toBe(200);
     expect(await profiles.text()).not.toMatch(/integration-access-token|model-key-not-access-token/);

@@ -1,5 +1,6 @@
 export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions';
 export type WorkspaceScope = 'project' | 'daily';
+export type InstanceIdentity = { name: string; kind: 'local' | 'server' };
 export type AgentEngine = 'claude' | 'antigravity';
 export type GatewayConnection = 'genai' | 'openai';
 export type AgentSettings = { profile: string; effort: string; permissionMode: PermissionMode };

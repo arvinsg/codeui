@@ -1,0 +1,8 @@
+.instance-badge { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 120px; padding: 4px 7px; border: 1px solid var(--border-soft); border-radius: 6px; background: var(--surface); color: var(--text-secondary); font-size: 11px; font-weight: 500; line-height: 16px; vertical-align: middle; }
+.instance-badge > svg { flex: none; }
+.instance-badge > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.instance-topbar { display: none; }
+.sidebar-collapsed .instance-topbar { display: inline-flex; }
+.auth-brand-row { display: flex; align-items: center; gap: 12px; }
+.auth-brand-row .instance-badge { max-width: 230px; }
+@media (max-width: 900px) { .instance-topbar { display: inline-flex; max-width: 100px; } }

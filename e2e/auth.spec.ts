@@ -1,8 +1,9 @@
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
+import type { InstanceIdentity } from '../shared/types';
 
 const token = 'browser-test-token-with-at-least-32-characters';
 
-async function mockAuthentication(page: Page, available = true) {
+async function mockAuthentication(page: Page, available = true, instance: InstanceIdentity = { name: 'zero', kind: 'server' }) {
   let authenticated = false;
   let enabled = true;
   let online = available;
@@ -17,13 +18,13 @@ async function mockAuthentication(page: Page, available = true) {
     if (pathname === '/api/auth/status') {
       if (!online) { await route.fulfill({ status: 503, json: { error: '访问安全配置无效，请检查配置文件' } }); return; }
       if (expiresAt <= Date.now()) authenticated = false;
-      await route.fulfill({ json: { enabled, authenticated: !enabled || authenticated, expiresAt: authenticated ? expiresAt : null } });
+      await route.fulfill({ json: { enabled, authenticated: !enabled || authenticated, expiresAt: authenticated ? expiresAt : null, instance } });
     } else if (pathname === '/api/auth/login') {
       loginCount += 1;
       expect(request.headers()['x-arvin-request']).toBe('1');
       if (request.postDataJSON().token !== token) { await route.fulfill({ status: 401, json: { error: '访问 Token 不正确' } }); return; }
       authenticated = true;
-      await route.fulfill({ json: { enabled, authenticated, expiresAt } });
+      await route.fulfill({ json: { enabled, authenticated, expiresAt, instance } });
     } else if (pathname === '/api/auth/logout') {
       authenticated = false;
       await route.fulfill({ json: { ok: true } });
@@ -52,7 +53,7 @@ async function mockAuthentication(page: Page, available = true) {
 async function signIn(page: Page) {
   await page.getByLabel('访问 Token', { exact: true }).fill(token);
   await page.getByRole('button', { name: '进入工作台' }).click();
-  await expect(page.getByRole('button', { name: '工作台设置' })).toBeVisible();
+  await expect(page.locator('.app-shell')).toBeVisible();
 }
 
 test('requires login before fetching private data and does not persist the access token in browser storage', async ({ page }, testInfo) => {
@@ -117,4 +118,57 @@ test('login stays usable on a narrow screen and respects the existing dark theme
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath('login-mobile.png'), fullPage: true });
+});
+
+test('keeps a stable server badge and favicon through login, refresh, sidebar collapse and logout', async ({ page }, testInfo) => {
+  await mockAuthentication(page);
+  await page.goto('/');
+  await expect(page.getByLabel('当前实例：zero')).toBeVisible();
+  await expect(page).toHaveTitle('[zero] 登录 Arvin');
+  const favicon = page.locator('link[rel="icon"]');
+  await expect(favicon).toHaveAttribute('href', /^data:image\/svg\+xml,/);
+  const icon = await favicon.getAttribute('href');
+  expect(decodeURIComponent(icon!)).toContain('fill="#3b82f6"');
+  await signIn(page);
+  await expect(page.locator('.sidebar .instance-badge')).toHaveText('zero');
+  await expect(page.locator('.sidebar .instance-badge')).toHaveAttribute('title', /http:\/\/127.0.0.1:5432/);
+  await expect(page).toHaveTitle('[zero] 日常会话');
+  await page.screenshot({ path: testInfo.outputPath('instance-desktop.png') });
+  await page.getByRole('button', { name: '收起侧栏', exact: true }).first().click();
+  await expect(page.locator('.topbar .instance-badge')).toBeVisible();
+  await page.reload();
+  await expect(page.locator('.topbar .instance-badge')).toBeVisible();
+  await expect(favicon).toHaveAttribute('href', icon!);
+  await page.getByRole('button', { name: '展开侧栏', exact: true }).click();
+  await page.getByRole('button', { name: '退出登录' }).click();
+  await expect(page).toHaveTitle('[zero] 登录 Arvin');
+  await expect(page.getByLabel('当前实例：zero')).toBeVisible();
+  await expect(favicon).toHaveAttribute('href', icon!);
+});
+
+test('long server names stay visible without overflowing dark mobile layouts', async ({ page }, testInfo) => {
+  const name = '长名称工作台'.repeat(8);
+  await mockAuthentication(page, true, { name, kind: 'server' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.goto('/');
+  await expect(page.getByLabel(`当前实例：${name}`)).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await signIn(page);
+  await expect(page.locator('.topbar .instance-badge')).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('instance-mobile.png') });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.getByRole('button', { name: '打开侧栏' }).click();
+  await expect(page.locator('.sidebar .instance-badge')).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test('local instances keep the original favicon and do not masquerade as remote servers', async ({ page }) => {
+  const server = await mockAuthentication(page, true, { name: '本地', kind: 'local' });
+  server.disable();
+  await page.goto('/');
+  await expect(page).toHaveTitle('[本地] 日常会话');
+  await expect(page.locator('.sidebar .instance-badge')).toHaveText('本地');
+  const icon = await page.locator('link[rel="icon"]').getAttribute('href');
+  expect(decodeURIComponent(icon!)).not.toContain('<circle');
 });
