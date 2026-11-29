@@ -99,6 +99,7 @@ function ProfileEditor({ profile, onSaved, onBack }: { profile: ModelProfile | n
         <div className="gateway-conversion">
           <label className="checkbox-label"><input type="checkbox" role="switch" aria-describedby="gateway-conversion-description" checked={connection === 'openai'} onChange={event => { setConnection(event.target.checked ? 'openai' : 'genai'); setConfirmed(false); setCheckResult(''); }} />启用内置 Gemini 转换</label>
           <p className="settings-note" id="gateway-conversion-description">{connection === 'openai' ? '已开启 · 适用于 OpenAI 兼容网关。Antigravity 的 Gemini 请求由后台转换为 Chat Completions，随任务自动启动和关闭。' : '已关闭 · 直接连接 Gemini 原生网关。网关必须支持 generateContent / streamGenerateContent；只有 OpenAI 接口的网关需要开启转换。'}</p>
+          {connection === 'openai' && <p className="settings-note">能力边界：支持文本和函数工具，不提供 Gemini 原生 Google 搜索、图像生成或内置代码执行。兼容模式会隐藏不可用的原生搜索工具；关闭转换前，请先确认网关确实支持 Gemini 原生协议。</p>}
         </div>
         <p className="settings-note">开关仅影响此模型配置的后续任务，不影响运行中的任务、Claude、其他模型或系统代理，无需手工启动代理。项目中可使用 Agent 工具，日常中自动使用隔离的纯问答模式。当前仅支持默认推理强度。</p>
         {profile && <><button type="button" className="button secondary" onClick={() => void check()}>检查已保存配置</button><p className="settings-note">检查 CLI、ACP 和模型选择，不发送模型提问。修改后请先保存；此检查不代表上游推理与工具调用已经联通。</p></>}

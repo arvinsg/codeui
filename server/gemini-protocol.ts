@@ -11,7 +11,29 @@ const schema = (value: unknown): unknown => {
   return Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'propertyOrdering').map(([key, entry]) => [key, key === 'type' && typeof entry === 'string' ? entry.toLowerCase() : schema(entry)]));
 };
 
+export class UnsupportedGeminiToolError extends Error {
+  constructor() {
+    super('当前内置转换不支持 Gemini 原生内置工具（如 Google 搜索），本次工具未执行。请继续其他可用任务，不要声称工具已执行；需要此能力时请使用支持对应工具的 Gemini 原生网关');
+    this.name = 'UnsupportedGeminiToolError';
+  }
+}
+
+export function limitAntigravityTools(payload: AcpObject): AcpObject {
+  if (!array(payload.tools).some(tool => tool.function?.name === 'search_web')) return payload;
+  const tools = array(payload.tools).filter(tool => tool.function?.name !== 'search_web');
+  const notice = 'Connection capability: search_web is unavailable because this OpenAI-compatible connection does not support Gemini Google Search grounding. Do not call search_web or claim to have searched the web. If current web sources are required, explain the limitation and ask for supplied sources or a gateway supporting native Gemini search. Continue other supported work when appropriate. Do not install or configure an alternative search service without user approval.';
+  const messages = [...payload.messages];
+  const systemIndex = messages.findIndex(message => message.role === 'system');
+  if (systemIndex >= 0) messages[systemIndex] = { ...messages[systemIndex], content: `${messages[systemIndex].content || ''}\n\n${notice}` };
+  else messages.unshift({ role: 'system', content: notice });
+  const result: AcpObject = { ...payload, messages, tools };
+  if (!tools.length) { delete result.tools; delete result.tool_choice; }
+  else if (result.tool_choice?.function?.name === 'search_web') result.tool_choice = 'auto';
+  return result;
+}
+
 export function toOpenAI(body: AcpObject, model: string, stream: boolean): AcpObject {
+  if (array(body.tools).some(tool => !Array.isArray(tool.functionDeclarations) || Object.keys(tool).some(key => key !== 'functionDeclarations'))) throw new UnsupportedGeminiToolError();
   const messages: AcpObject[] = [];
   const pending: Array<{ id: string; name: string }> = [];
   const systemParts = array(body.systemInstruction?.parts);
@@ -61,7 +83,6 @@ export function toOpenAI(body: AcpObject, model: string, stream: boolean): AcpOb
     ? { type: 'json_schema', json_schema: { name: 'response', schema: schema(generation.responseJsonSchema || generation.responseSchema) } } : { type: 'json_object' };
   const declarations: AcpObject[] = [];
   for (const tool of array(body.tools)) {
-    if (!Array.isArray(tool.functionDeclarations)) throw new Error('兼容模式不支持 Gemini 内置工具，请使用原生网关');
     for (const declaration of tool.functionDeclarations) declarations.push({ type: 'function', function: { name: declaration.name, ...(declaration.description ? { description: declaration.description } : {}), parameters: schema(declaration.parametersJsonSchema || declaration.parameters || { type: 'object', properties: {} }) } });
   }
   if (declarations.length) result.tools = declarations;

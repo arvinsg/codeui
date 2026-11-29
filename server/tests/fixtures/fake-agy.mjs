@@ -49,6 +49,23 @@ createInterface({ input: process.stdin }).on('line', async line => {
       } catch {}
       return;
     }
+    if (text === 'bridge-search') {
+      try {
+        const endpoint = `${process.env.AGY_LLM_GATEWAY_URL}/v1beta/models/${model}:generateContent`;
+        const headers = { Authorization: `Bearer ${process.env.AGY_LLM_GATEWAY_API_KEY}`, 'Content-Type': 'application/json' };
+        send({ method: 'session/update', params: { sessionId: nativeId, update: { sessionUpdate: 'tool_call', toolCallId: 'search-1', title: 'Search Web', status: 'pending' } } });
+        const unavailable = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify({ contents: [], tools: [{ googleSearch: {} }] }) });
+        const rejected = await unavailable.json();
+        if (unavailable.status !== 400) throw new Error('Search must fail explicitly without terminating the agent');
+        send({ method: 'session/update', params: { sessionId: nativeId, update: { sessionUpdate: 'tool_call_update', toolCallId: 'search-1', status: 'failed', content: [{ type: 'content', content: { type: 'text', text: rejected.error.message } }] } } });
+        const continued = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Continue without web search' }] }] }) });
+        if (!continued.ok) throw new Error('Following model request failed');
+        const body = await continued.json();
+        send({ method: 'session/update', params: { sessionId: nativeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: body.candidates[0].content.parts[0].text } } } });
+        send({ id: message.id, result: { stopReason: 'end_turn' } });
+      } catch { send({ id: message.id, error: { code: -32000, message: 'Search recovery failed' } }); }
+      return;
+    }
     if (text === 'bridge') {
       const contents = [{ role: 'user', parts: [{ text: 'call echo' }] }];
       const request = async () => {

@@ -13,6 +13,49 @@ async function upstream(handler: RequestListener) {
 }
 
 describe('task-local Gemini bridge', () => {
+  it('returns a nonretryable tool error without forwarding an ungrounded search or killing the agent', async () => {
+    const calls: any[] = [];
+    let failures = 0;
+    const origin = await upstream(async (request, response) => {
+      const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(chunk);
+      calls.push(JSON.parse(Buffer.concat(chunks).toString()));
+      response.writeHead(200, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ choices: [{ message: { content: 'continued' }, finish_reason: 'stop' }] }));
+    });
+    const bridge = await startGeminiBridge(origin, 'key', 'model', new AbortController().signal, () => { failures++; }); cleanup.push(bridge.close);
+    const headers = { Authorization: `Bearer ${bridge.credential}`, 'Content-Type': 'application/json' };
+    for (const method of ['generateContent', 'streamGenerateContent']) {
+      const unsupported = await fetch(`${bridge.url}/v1beta/models/model:${method}`, { method: 'POST', headers, body: JSON.stringify({ contents: [], tools: [{ googleSearch: {} }] }) });
+      expect(unsupported.status).toBe(400);
+      expect(await unsupported.json()).toMatchObject({ error: { status: 'INVALID_ARGUMENT', message: expect.stringContaining('本次工具未执行') } });
+      expect(bridge.error()).toBe('');
+    }
+    expect(failures).toBe(0); expect(calls).toHaveLength(0);
+    const next = await fetch(`${bridge.url}/v1beta/models/model:generateContent`, { method: 'POST', headers, body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Continue the supported work' }] }], tools: [{ functionDeclarations: [{ name: 'search_web' }, { name: 'read_file' }] }] }) });
+    expect(next.status).toBe(200);
+    expect(await next.text()).toContain('continued');
+    expect(calls[0].tools.map((tool: any) => tool.function.name)).toEqual(['read_file']);
+    expect(calls[0].messages[0].content).toContain('search_web is unavailable');
+    expect(bridge.error()).toBe(''); expect(failures).toBe(0);
+  });
+
+  it('preserves a fatal model error when another tool or successful request finishes later', async () => {
+    let calls = 0;
+    let failures = 0;
+    const origin = await upstream((_request, response) => {
+      calls++;
+      response.writeHead(calls === 1 ? 401 : 200, { 'Content-Type': 'application/json' });
+      response.end(calls === 1 ? '{}' : JSON.stringify({ choices: [{ message: { content: 'another request' }, finish_reason: 'stop' }] }));
+    });
+    const bridge = await startGeminiBridge(origin, 'key', 'model', new AbortController().signal, () => { failures++; }); cleanup.push(bridge.close);
+    const options = { method: 'POST', headers: { Authorization: `Bearer ${bridge.credential}` }, body: JSON.stringify({ contents: [] }) };
+    const url = `${bridge.url}/v1beta/models/model:generateContent`;
+    expect((await fetch(url, options)).status).toBe(502);
+    expect(bridge.error()).toContain('HTTP 401');
+    expect((await fetch(url, { ...options, body: JSON.stringify({ contents: [], tools: [{ googleSearch: {} }] }) })).status).toBe(400);
+    expect((await fetch(url, options)).status).toBe(200);
+    expect(bridge.error()).toContain('HTTP 401'); expect(failures).toBe(1);
+  });
+
   it('requires a task credential, constrains routes/models and forwards only server-configured credentials', async () => {
     const calls: Array<{ url?: string; authorization?: string; model: string }> = [];
     const origin = await upstream(async (request, response) => {

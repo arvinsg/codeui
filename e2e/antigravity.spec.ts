@@ -65,6 +65,7 @@ test('adds an Antigravity model using three gateway fields and an explicit conve
   await expect(page.getByRole('switch', { name: '启用内置 Gemini 转换' })).not.toBeChecked();
   await page.getByRole('switch', { name: '启用内置 Gemini 转换' }).check();
   await expect(page.locator('.gateway-conversion')).toContainText('已开启');
+  await expect(page.locator('.gateway-conversion')).toContainText('不提供 Gemini 原生 Google 搜索');
   await expect(page.getByText('添加变量', { exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath('gemini-settings-mobile.png'), fullPage: true });
@@ -82,7 +83,8 @@ test('adds an Antigravity model using three gateway fields and an explicit conve
 });
 
 test('turns conversion off for one saved model with consent and preserves credentials', async ({ page }) => {
-  const server = await fixture(page);
+  const server = await fixture(page, true);
+  await expect(page.getByRole('note')).toContainText('不提供原生 Google 搜索');
   await page.getByRole('button', { name: '工作台设置' }).click();
   await page.locator('.connection-profile', { hasText: '公司 Gemini' }).getByRole('button', { name: '编辑', exact: true }).click();
   await page.getByRole('switch', { name: '启用内置 Gemini 转换' }).uncheck();
@@ -95,6 +97,8 @@ test('turns conversion off for one saved model with consent and preserves creden
   await expect(page.locator('.connection-profile', { hasText: '公司 Gemini' })).toContainText('内置转换已关闭');
   await page.locator('.connection-profile', { hasText: '公司 Gemini' }).getByRole('button', { name: '编辑', exact: true }).click();
   await expect(page.getByRole('switch', { name: '启用内置 Gemini 转换' })).not.toBeChecked();
+  await page.getByRole('button', { name: '关闭设置' }).click();
+  await expect(page.getByRole('note')).toHaveCount(0);
 });
 
 test('offers Gemini in a new daily conversation and sends through the selected agent', async ({ page }) => {
@@ -105,6 +109,7 @@ test('offers Gemini in a new daily conversation and sends through the selected a
   await page.getByRole('menuitemradio', { name: /公司 Gemini/ }).click();
   await expect(page.getByRole('dialog', { name: '切换执行引擎' })).toHaveCount(0);
   await expect(page.locator('.topbar-title')).toContainText('Antigravity');
+  await expect(page.getByRole('note')).toHaveCount(0);
   await expect(page.locator('.composer-options')).not.toContainText('标准权限');
   await page.getByRole('combobox', { name: '消息输入' }).fill('解释一下什么是彩虹');
   await page.getByRole('button', { name: '发送消息' }).click();

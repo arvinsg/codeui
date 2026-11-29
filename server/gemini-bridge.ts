@@ -1,6 +1,6 @@
 import { createServer, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { fromOpenAI, OpenAIStream, toOpenAI } from './gemini-protocol.js';
+import { fromOpenAI, limitAntigravityTools, OpenAIStream, toOpenAI, UnsupportedGeminiToolError } from './gemini-protocol.js';
 import type { AcpObject } from './acp-client.js';
 
 export async function startGeminiBridge(upstream: string, apiKey: string, model: string, signal: AbortSignal, onFailure?: () => void) {
@@ -11,7 +11,7 @@ export async function startGeminiBridge(upstream: string, apiKey: string, model:
   let lastError = '';
   const server = createServer(async (request, response) => {
     const fail = (status: number, message: string, record = false) => {
-      if (record) lastError = message;
+      if (record && !lastError) lastError = message;
       if (!response.headersSent) { response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); response.end(JSON.stringify({ error: { code: status, message, status: 'INVALID_ARGUMENT' } })); }
       else response.destroy();
       if (record) onFailure?.();
@@ -28,7 +28,6 @@ export async function startGeminiBridge(upstream: string, apiKey: string, model:
     if (/^\/v1beta:[a-zA-Z]+$/.test(pathname)) { request.resume(); response.writeHead(200, { 'Content-Type': 'application/json' }); response.end('{}'); return; }
     const match = /^\/v1beta\/models\/([^/]+):(streamGenerateContent|generateContent)$/.exec(pathname);
     if (!match || match[1] !== model) { request.resume(); fail(400, '模型 ID 与当前任务配置不匹配，未自动替换'); return; }
-    lastError = '';
     const controller = new AbortController();
     requests.add(controller);
     const abort = () => controller.abort();
@@ -40,7 +39,7 @@ export async function startGeminiBridge(upstream: string, apiKey: string, model:
       let length = 0;
       for await (const chunk of request) { length += chunk.length; if (length > 8 * 1024 * 1024) throw new Error('模型请求超过 8MB 限制'); chunks.push(chunk); }
       const stream = match[2] === 'streamGenerateContent';
-      const payload = toOpenAI(JSON.parse(Buffer.concat(chunks).toString('utf8')), model, stream);
+      const payload = limitAntigravityTools(toOpenAI(JSON.parse(Buffer.concat(chunks).toString('utf8')), model, stream));
       const result = await fetch(endpoint, { method: 'POST', redirect: 'error', headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: stream ? 'text/event-stream' : 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]) });
       if (!result.ok) {
         await result.body?.cancel();
@@ -63,7 +62,8 @@ export async function startGeminiBridge(upstream: string, apiKey: string, model:
         response.end(JSON.stringify(converted));
       }
     } catch (error) {
-      fail(502, error instanceof SyntaxError ? '网关返回了无效 JSON 或工具参数' : error instanceof Error && !/fetch failed|aborted|timed out/i.test(error.message) ? error.message : '模型网关连接失败、超时或任务已停止，未自动重试', true);
+      if (error instanceof UnsupportedGeminiToolError) fail(400, error.message);
+      else fail(502, error instanceof SyntaxError ? '网关返回了无效 JSON 或工具参数' : error instanceof Error && !/fetch failed|aborted|timed out/i.test(error.message) ? error.message : '模型网关连接失败、超时或任务已停止，未自动重试', true);
     } finally { signal.removeEventListener('abort', abort); requests.delete(controller); }
   });
   server.requestTimeout = 30_000;

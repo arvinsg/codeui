@@ -48,6 +48,7 @@ export function Composer({ value, onChange, profiles, profile, effort, permissio
   useEffect(() => { if (autoFocus && !disabled) textareaRef.current?.focus(); }, [autoFocus, disabled]);
 
   const selectedEffort = EFFORT_OPTIONS.find(option => option.id === effort);
+  const selectedProfile = profiles.find(option => option.name === profile);
 
   return (
     <div className={`composer-seat ${hero ? 'hero' : ''} ${expanded ? 'expanded' : ''}`}>
@@ -99,6 +100,7 @@ export function Composer({ value, onChange, profiles, profile, effort, permissio
         </div>
       </div>
       <div className={`composer-hint ${running ? 'running-hint' : ''}`}><span>{sending ? '正在等待服务端确认…' : !connected ? '连接中断 · 草稿已保留' : running ? '正在执行 · 停止后可继续发送' : 'Enter 发送 · Shift + Enter 换行'}</span><span>{running ? '模型与权限切换在下一轮生效' : daily ? '' : '/ 技能 · @ 文件与目录'}</span></div>
+      {!daily && selectedProfile?.engine === 'antigravity' && selectedProfile.connection === 'openai' && <p className="composer-capability-note" role="note">当前为内置转换模式，不提供原生 Google 搜索；其他可用工具保持不变。</p>}
     </div>
   );
 }

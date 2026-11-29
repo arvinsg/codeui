@@ -181,6 +181,7 @@
 .send-button:hover:not(:disabled) { background: var(--text-secondary); }
 .send-button.stop { background: var(--text-secondary); }
 .composer-hint { display: flex; justify-content: space-between; gap: 8px; padding: 8px 9px 0; color: var(--muted); font-size: 10px; }
+.composer-capability-note { margin: 6px 9px 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .permission-panel { width: calc(100% - 32px); max-width: 780px; max-height: 42dvh; overflow-y: auto; margin: 0 auto 8px; padding: 13px 15px; border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border)); border-radius: 14px; background: var(--surface-raised); box-shadow: var(--shadow); }
 .question-custom { display: block; width: 100%; margin-top: 9px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 12px; }
 .run-error .button { display: block; margin-top: 10px; font-size: 12px; }

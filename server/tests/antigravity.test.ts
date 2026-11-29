@@ -154,6 +154,27 @@ describe('Antigravity ACP runtime with a local fake agent', () => {
     expect(registry.snapshot(session.id)?.error).toContain('自定义 thinkingBudget');
   });
 
+  it('keeps a native search failure in its tool step and lets the agent finish the rest of the task', async () => {
+    let requests = 0;
+    const upstream = createServer((_request, response) => {
+      requests++;
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'Continued without pretending to search' } }] }));
+    });
+    await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    try {
+      const { configuration, runtime, registry, session } = setup();
+      configuration.saveProfile({ name: 'Gemini', previousName: 'Gemini', connection: 'openai', confirmProviderChange: true, env: { AGY_LLM_GATEWAY_URL: `http://127.0.0.1:${(upstream.address() as { port: number }).port}` } });
+      runtime.execute({ sessionId: session.id, text: 'bridge-search' });
+      await vi.waitFor(() => expect(registry.snapshot(session.id)?.isRunning).toBe(false), { timeout: 5000 });
+      expect(registry.snapshot(session.id)?.error).toBeUndefined();
+      expect(requests).toBe(1);
+      const history = await new AgentHistory(session.id).page(100, 0);
+      expect(history.messages.flatMap(message => message.blocks).find(block => block.kind === 'tool')).toMatchObject({ status: 'error', output: expect.stringContaining('本次工具未执行') });
+      expect(JSON.stringify(history)).toContain('Continued without pretending to search');
+    } finally { upstream.closeAllConnections(); await new Promise<void>(resolve => upstream.close(() => resolve())); }
+  });
+
   it('runs the complete ACP → Gemini bridge → OpenAI multi-tool-turn path on local fixtures', async () => {
     const requests: any[] = [];
     const upstream = createServer(async (request, response) => {

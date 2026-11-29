@@ -1,8 +1,42 @@
 import { describe, expect, it } from 'vitest';
-import { fromOpenAI, OpenAIStream, toOpenAI } from '../gemini-protocol.js';
+import { fromOpenAI, limitAntigravityTools, OpenAIStream, toOpenAI, UnsupportedGeminiToolError } from '../gemini-protocol.js';
 import { readSse } from '../gemini-bridge.js';
 
 describe('Gemini and OpenAI compatibility', () => {
+  it('excludes only the unavailable native search declaration and keeps history and other tools intact', () => {
+    const converted = toOpenAI({
+      systemInstruction: { parts: [{ text: 'original instructions' }] },
+      contents: [{ role: 'model', parts: [{ functionCall: { id: 'search-call', name: 'search_web', args: { query: 'history' } } }] }, { role: 'user', parts: [{ functionResponse: { id: 'search-call', name: 'search_web', response: { error: 'search unavailable' } } }] }],
+      tools: [{ functionDeclarations: [{ name: 'search_web' }, { name: 'read_file' }, { name: 'run_command' }, { name: 'mcp_search' }] }],
+    }, 'model', true);
+    const original = structuredClone(converted);
+    const result = limitAntigravityTools(converted);
+    expect(result.tools.map((tool: any) => tool.function.name)).toEqual(['read_file', 'run_command', 'mcp_search']);
+    expect(result.messages[0].content).toContain('original instructions');
+    expect(result.messages[0].content).toContain('Do not call search_web or claim to have searched');
+    expect(result.messages.slice(1)).toEqual(converted.messages.slice(1));
+    expect(converted).toEqual(original);
+  });
+
+  it('does not leave an impossible tool choice or an empty tool list after capability filtering', () => {
+    const search = { type: 'function', function: { name: 'search_web' } };
+    for (const toolChoice of ['auto', 'required', search]) {
+      const result = limitAntigravityTools({ messages: [], tools: [search], tool_choice: toolChoice });
+      expect(result).not.toHaveProperty('tools');
+      expect(result).not.toHaveProperty('tool_choice');
+      expect(result.messages[0]).toMatchObject({ role: 'system' });
+    }
+    expect(limitAntigravityTools({ messages: [], tools: [search, { type: 'function', function: { name: 'read_file' } }], tool_choice: search }).tool_choice).toBe('auto');
+    const noSearch = { messages: [], tools: [{ type: 'function', function: { name: 'read_file' } }] };
+    expect(limitAntigravityTools(noSearch)).toBe(noSearch);
+  });
+
+  it('identifies built-in tools before generation conversion and never silently strips mixed declarations', () => {
+    for (const tool of [{ googleSearch: {} }, { google_search: {} }, { urlContext: {} }, { codeExecution: {} }, { functionDeclarations: [{ name: 'read_file' }], googleSearch: {} }]) {
+      expect(() => toOpenAI({ contents: [], tools: [tool], generationConfig: { topK: 40 } }, 'model', false)).toThrow(UnsupportedGeminiToolError);
+    }
+  });
+
   it('preserves signed parallel tools across a complete multi-turn round trip', () => {
     const response = fromOpenAI({ choices: [{ message: { content: 'Checking', tool_calls: [
       { id: 'first', function: { name: 'read_file', arguments: '{"path":"a"}' }, extra_content: { google: { thought_signature: 'signed-original' } } },
