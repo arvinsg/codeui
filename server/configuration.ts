@@ -3,14 +3,16 @@ import { config } from './config.js';
 import { JsonFile } from './json-file.js';
 import { validateAuthConfiguration, type AuthConfiguration } from './auth.js';
 import type { SessionRecord } from './store.js';
-import type { AgentSettings, ProfileInput, ModelProfile, EnvironmentField, RunSelection, SessionSummary, SettingsInput, SettingsView } from '../shared/types.js';
+import type { AgentEngine, GatewayConnection, AgentSettings, ProfileInput, ModelProfile, EnvironmentField, RunSelection, SessionSummary, SettingsInput, SettingsView } from '../shared/types.js';
 
 export type Environment = Record<string, string | null>;
-type StoredProfile = { name: string; env: Environment };
+type StoredProfile = { name: string; engine?: AgentEngine; connection?: GatewayConnection; env: Environment };
 export type ConfigurationData = { version: 1; profiles: StoredProfile[]; defaults: Record<string, AgentSettings>; auth?: AuthConfiguration };
 const BASE: AgentSettings = { profile: '', effort: 'default', permissionMode: 'default' };
 export const ENV_KEYS = new Set(['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL', 'API_TIMEOUT_MS', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY']);
-const SAFE_VALUES = new Set(['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL', 'API_TIMEOUT_MS']);
+export const AGY_ENV_KEYS = new Set(['AGY_LLM_GATEWAY_URL', 'AGY_LLM_GATEWAY_API_KEY', 'AGY_LLM_GATEWAY_MODELS']);
+const ALL_ENV_KEYS = new Set([...ENV_KEYS, ...AGY_ENV_KEYS]);
+const SAFE_VALUES = new Set(['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL', 'API_TIMEOUT_MS', 'AGY_LLM_GATEWAY_MODELS']);
 const publicEnvironment = (env: Environment): EnvironmentField[] => Object.entries(env).map(([key, value]) => ({ key, unset: value === null, secret: !SAFE_VALUES.has(key), ...((value !== null && SAFE_VALUES.has(key)) ? { value } : {}) }));
 const profileName = (value: unknown): string => {
   if (typeof value !== 'string' || !value.trim() || value.length > 80 || /[\x00-\x1f]/.test(value)) throw new Error('模型名称无效');
@@ -18,23 +20,45 @@ const profileName = (value: unknown): string => {
 };
 const mergeEnvironment = (current: Environment, patch: unknown, removeKeys: unknown): Environment => {
   if (patch !== undefined && (!patch || typeof patch !== 'object' || Array.isArray(patch))) throw new Error('环境变量必须为键值对象');
-  if (removeKeys !== undefined && (!Array.isArray(removeKeys) || !removeKeys.every(key => typeof key === 'string' && ENV_KEYS.has(key)))) throw new Error('移除的变量名无效');
+  if (removeKeys !== undefined && (!Array.isArray(removeKeys) || !removeKeys.every(key => typeof key === 'string' && ALL_ENV_KEYS.has(key)))) throw new Error('移除的变量名无效');
   const result = { ...current };
   for (const key of (removeKeys || []) as string[]) delete result[key];
   for (const [key, value] of Object.entries(patch || {})) {
-    if (!ENV_KEYS.has(key)) throw new Error(`不支持的环境变量：${key}`);
+    if (!ALL_ENV_KEYS.has(key)) throw new Error(`不支持的环境变量：${key}`);
     if (value !== null && (typeof value !== 'string' || value.length > 8000 || /[\x00\r\n]/.test(value))) throw new Error(`变量 ${key} 的值无效`);
-    if (key === 'ANTHROPIC_BASE_URL' && value) {
+    if ((key === 'ANTHROPIC_BASE_URL' || key === 'AGY_LLM_GATEWAY_URL') && value) {
       let url: URL;
       try { url = new URL(value); } catch { throw new Error('服务地址必须为完整 HTTP(S) URL'); }
       if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('服务地址不允许凭证、查询参数或非 HTTP(S) 协议');
     }
     result[key] = value as string | null;
   }
-  if (!result.ANTHROPIC_BASE_URL) throw new Error('请配置 ANTHROPIC_BASE_URL');
   if (result.ANTHROPIC_AUTH_TOKEN && result.ANTHROPIC_API_KEY) throw new Error('请选择一种认证方式，不能同时配置 Auth Token 和 API Key');
   return result;
 };
+function validateProfile(profile: StoredProfile): void {
+  const engine = profile.engine ?? 'claude';
+  if (!['claude', 'antigravity'].includes(engine)) throw new Error('执行引擎无效');
+  const keys = engine === 'claude' ? ENV_KEYS : AGY_ENV_KEYS;
+  if (Object.keys(profile.env).some(key => !keys.has(key))) throw new Error('环境变量与执行引擎不匹配');
+  if (engine === 'claude') {
+    if (profile.connection !== undefined) throw new Error('Claude 配置不支持 Gemini 连接方式');
+    if (!profile.env.ANTHROPIC_BASE_URL) throw new Error('请配置 ANTHROPIC_BASE_URL');
+    return;
+  }
+  if (!['genai', 'openai'].includes(profile.connection ?? 'genai')) throw new Error('网关连接方式无效');
+  if (!profile.env.AGY_LLM_GATEWAY_URL || !profile.env.AGY_LLM_GATEWAY_API_KEY) throw new Error('请填写 Antigravity 网关地址和 API Key');
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/.test(profile.env.AGY_LLM_GATEWAY_MODELS || '')) throw new Error('请填写一个有效的模型 ID（字母、数字、点、下划线或短横线）');
+  const url = new URL(profile.env.AGY_LLM_GATEWAY_URL);
+  if (url.protocol === 'http:' && !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) throw new Error('远端网关必须使用 HTTPS，避免暴露 API Key');
+}
+export type PreparedProfile = { engine: AgentEngine; connection: GatewayConnection; env: NodeJS.ProcessEnv };
+function prepareProfile(profile: StoredProfile): PreparedProfile {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (ALL_ENV_KEYS.has(key) || /^(ANTHROPIC_|CLAUDE_CODE_USE_|ARVINUI_|AGY_|GEMINI_|GOOGLE_|OPENAI_)/.test(key) || ['CLAUDECODE', 'ALL_PROXY', 'all_proxy', 'http_proxy', 'https_proxy', 'no_proxy'].includes(key)) delete env[key];
+  for (const [key, value] of Object.entries(profile.env)) if (value !== null) env[key] = value;
+  return { engine: profile.engine ?? 'claude', connection: profile.connection ?? 'genai', env };
+}
 function validateSettings(settings: AgentSettings, daily = false) {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('配置无效');
   if (settings.profile !== '') profileName(settings.profile);
@@ -52,6 +76,7 @@ function validateData(value: unknown): asserts value is ConfigurationData {
     if (name !== entry.name || names.has(name) || !entry.env) throw new Error('模型名称不能重复或包含首尾空格');
     names.add(name);
     mergeEnvironment({}, entry.env, []);
+    validateProfile(entry);
   }
   for (const [key, entry] of Object.entries(data.defaults)) {
     if (!['global', 'daily'].includes(key) && !/^project:[a-f0-9]{16}$/.test(key)) throw new Error('默认配置范围无效');
@@ -67,7 +92,13 @@ export class ConfigurationStore {
     if (filePath !== ':memory:' && !fs.existsSync(filePath)) this.file.write(this.file.read());
   }
 
-  profiles(): ModelProfile[] { return this.file.read().profiles.map(({ name, env }) => ({ name, environment: publicEnvironment(env) })); }
+  profiles(): ModelProfile[] { return this.file.read().profiles.map(({ name, env, engine, connection }) => ({ name, ...(engine ? { engine } : {}), ...(connection ? { connection } : {}), environment: publicEnvironment(env) })); }
+
+  prepare(name: string): PreparedProfile {
+    const profile = this.file.read().profiles.find(entry => entry.name === name);
+    if (!profile) throw new Error('模型配置不存在');
+    return prepareProfile(profile);
+  }
 
   saveProfile(input: ProfileInput): ModelProfile {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('模型配置无效');
@@ -77,8 +108,13 @@ export class ConfigurationStore {
     const name = profileName(input.name);
     if (data.profiles.some(entry => entry.name === name && entry !== existing)) throw new Error('模型名称不能重复');
     const env = mergeEnvironment(existing?.env || {}, input.env, input.removeKeys);
-    if (existing && env.ANTHROPIC_BASE_URL !== existing.env.ANTHROPIC_BASE_URL && input.confirmProviderChange !== true) throw new Error('修改服务地址前请确认已有上下文可能发送给新的服务商');
-    const entry = { name, env };
+    const engine = input.engine ?? existing?.engine ?? 'claude';
+    if (existing && engine !== (existing.engine ?? 'claude')) throw new Error('已有模型配置不能更换执行引擎，请新增配置');
+    const connection = input.connection ?? existing?.connection ?? 'genai';
+    if (existing && (env.ANTHROPIC_BASE_URL !== existing.env.ANTHROPIC_BASE_URL || env.AGY_LLM_GATEWAY_URL !== existing.env.AGY_LLM_GATEWAY_URL || connection !== (existing.connection ?? 'genai')) && input.confirmProviderChange !== true) throw new Error('修改服务地址前请确认已有上下文可能发送给新的服务商');
+    if (engine === 'claude' && input.connection !== undefined) throw new Error('Claude 配置不支持 Gemini 连接方式');
+    const entry: StoredProfile = { name, env, ...(engine !== 'claude' ? { engine, connection } : {}) };
+    validateProfile(entry);
     if (existing && existing.name !== name) {
       for (const settings of Object.values(data.defaults)) if (settings.profile === existing.name) settings.profile = name;
     }
@@ -110,7 +146,11 @@ export class ConfigurationStore {
   private validateWith(data: ConfigurationData, settings: AgentSettings, daily = false) {
     if (settings?.profile === '') throw new Error('请先在左下角设置中添加并选择模型');
     validateSettings(settings, daily);
-    if (!data.profiles.some(entry => entry.name === settings.profile)) throw new Error(`模型配置不存在：${settings.profile}。请在左下角设置中选择模型`);
+    const profile = data.profiles.find(entry => entry.name === settings.profile);
+    if (!profile) throw new Error(`模型配置不存在：${settings.profile}。请在左下角设置中选择模型`);
+    if (profile.engine === 'antigravity') {
+      if (settings.effort !== 'default') throw new Error('Antigravity 当前仅支持默认推理强度');
+    }
   }
   validate(settings: AgentSettings, daily = false) { this.validateWith(this.file.read(), settings, daily); }
 
@@ -128,10 +168,16 @@ export class ConfigurationStore {
   resolve(session: SessionRecord, selection: RunSelection = {}) {
     const data = this.file.read();
     const settings = this.storedDefaults(data, this.key(session));
-    if (selection.profile !== undefined) {
-      profileName(selection.profile);
-      if (data.profiles.some(entry => entry.name === selection.profile)) settings.profile = selection.profile;
-    }
+    const boundEngine = session.engine ?? (session.jsonlPath ? 'claude' : undefined);
+    if (selection.profile !== undefined) profileName(selection.profile);
+    const explicit = data.profiles.find(entry => entry.name === selection.profile);
+    if (explicit && boundEngine && (explicit.engine ?? 'claude') !== boundEngine) throw new Error('此会话的执行引擎与所选模型不匹配，请选择同引擎模型或新建会话');
+    const profile = explicit ?? [session.lastProfile, settings.profile, data.defaults.global?.profile]
+      .map(name => data.profiles.find(entry => entry.name === name))
+      .find(entry => entry && (!boundEngine || (entry.engine ?? 'claude') === boundEngine));
+    if (!profile) throw new Error(boundEngine ? '没有可用的同引擎默认模型，请选择模型；切换执行引擎需要新建会话' : '默认模型配置不存在，请先在左下角设置中添加并选择模型');
+    settings.profile = profile.name;
+    if (profile.engine === 'antigravity') settings.effort = 'default';
     if (selection.effort !== undefined) settings.effort = selection.effort;
     if (selection.permissionMode !== undefined) {
       if (session.scope === 'daily' && selection.permissionMode !== 'default') throw new Error('日常会话仅支持无工具问答');
@@ -139,23 +185,19 @@ export class ConfigurationStore {
       settings.permissionMode = selection.permissionMode;
     }
     this.validateWith(data, settings, session.scope === 'daily');
-    const profile = data.profiles.find(entry => entry.name === settings.profile)!;
-    const env = { ...process.env };
-    for (const key of Object.keys(env)) if (ENV_KEYS.has(key) || key.startsWith('ANTHROPIC_') || key.startsWith('CLAUDE_CODE_USE_') || key.startsWith('ARVINUI_') || key === 'CLAUDECODE') delete env[key];
-    for (const [key, value] of Object.entries(profile.env)) { if (value !== null) env[key] = value; }
-    return { ...settings, env };
+    return { ...settings, ...prepareProfile(profile) };
   }
 
   summary(session: SessionRecord): SessionSummary {
-    const { jsonlPath, projectPath, ...publicSession } = session;
-    const base = { ...publicSession, projectPath: session.scope === 'daily' ? undefined : projectPath, hasTranscript: Boolean(jsonlPath) };
+    const { jsonlPath, projectPath, cliSessionId: _cliSessionId, ...publicSession } = session;
+    const base = { ...publicSession, ...(session.engine || jsonlPath ? { engine: session.engine ?? 'claude' as const } : {}), projectPath: session.scope === 'daily' ? undefined : projectPath, hasTranscript: Boolean(jsonlPath || session.cliSessionId) };
     try {
-      const { env: _env, ...settings } = this.resolve(session);
+      const { env: _env, engine: _engine, connection: _connection, ...settings } = this.resolve(session);
       return { ...base, ...settings };
     } catch (error) {
       let effective: AgentSettings = { ...BASE };
       try { effective = this.defaults(this.key(session)); } catch {}
-      return { ...base, ...effective, configurationError: error instanceof Error ? error.message : '配置无效' };
+      return { ...base, ...effective, profile: '', effort: 'default', configurationError: error instanceof Error ? error.message : '配置无效' };
     }
   }
 }

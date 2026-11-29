@@ -29,10 +29,11 @@ export function projectPreferences(value: unknown): ProjectPreferences {
 
 export function sessionPreferences(value: unknown): SessionPreferences {
   const input = object(value);
-  if (Object.keys(input).some(key => !['title', 'pinned'].includes(key))) throw new Error('会话只保存标题和置顶信息；模型、推理强度和临时权限在发送时选择，不写入会话配置');
+  if (Object.keys(input).some(key => !['title', 'pinned', 'lastProfile'].includes(key))) throw new Error('会话只保存标题、置顶和上次选择的模型；推理强度和临时权限不写入会话配置');
   const result: ReturnType<typeof sessionPreferences> = {};
   if (input.pinned !== undefined) result.pinned = projectPreferences({ pinned: input.pinned }).pinned;
   if (input.title !== undefined) result.title = string(input.title, '标题', 200).trim();
+  if (input.lastProfile !== undefined) result.lastProfile = string(input.lastProfile, '模型名称', 80).trim();
   return result;
 }
 

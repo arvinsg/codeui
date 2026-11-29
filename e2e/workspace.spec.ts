@@ -1,5 +1,6 @@
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import type { ClientCommand, ModelProfile, DisplayMessage, RunEvent, RunSnapshot, ServerFrame, SessionSummary, SettingsView } from '../shared/types';
+import { applyMessageEvent } from '../shared/message-state';
 
 async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?: boolean; disconnectOnSend?: boolean; rejectPreferences?: boolean; manySessions?: boolean; manyTurns?: boolean; turnCount?: number; paged?: boolean; omitAck?: boolean; omitEvents?: boolean; unknownSend?: boolean } = {}) {
   const projects = [{ id: 'alpha', name: 'arvinui', path: '/workspace/arvinui', pinned: false }, { id: 'beta', name: 'design-system', path: '/workspace/design-system', pinned: false }];
@@ -11,7 +12,7 @@ async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?
     if (!profiles.some(profile => profile.name === value.profile)) value.profile = defaults.global.profile;
     return value;
   };
-  const summary = (item: SessionSummary): SessionSummary => ({ ...item, projectName: projects.find(project => project.id === item.projectId)?.name || '日常会话', ...settings(item.projectId || 'daily'), ...(profiles.length ? {} : { configurationError: '请先在左下角设置中添加并选择模型' }) });
+  const summary = (item: SessionSummary): SessionSummary => ({ ...item, projectName: projects.find(project => project.id === item.projectId)?.name || '日常会话', ...settings(item.projectId || 'daily'), ...(profiles.some(profile => profile.name === item.lastProfile) ? { profile: item.lastProfile! } : {}), ...(profiles.length ? {} : { configurationError: '请先在左下角设置中添加并选择模型' }) });
   const sessions = [session('new', 'alpha', '新会话'), session('review', 'alpha', '梳理会话与流式消息流程'), session('other', 'beta', '组件库的可访问性检查')];
   if (options.manySessions) sessions.push(...Array.from({ length: 10 }, (_, index) => ({ ...session(`older-${index + 1}`, 'alpha', `历史任务 ${index + 1}`), updatedAt: `2026-11-${String(20 - index).padStart(2, '0')}T07:00:00Z` })));
   const archived = new Set<string>();
@@ -46,14 +47,14 @@ async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?
     const pathname = new URL(request.url()).pathname;
     let body: unknown = {};
     if (pathname === '/api/auth/status') body = { enabled: false, authenticated: true, expiresAt: null };
-    else if (pathname === '/api/storage') body = { configurationPath: '/home/test/.arvinui/config.json', statePath: '/home/test/.arvinui/state.json', transcriptDirectory: '/home/test/.claude/projects', dailyDirectory: '/home/test/.arvinui/daily' };
+    else if (pathname === '/api/storage') body = { configurationPath: '/home/test/.arvinui/config.json', statePath: '/home/test/.arvinui/state.json', transcriptDirectory: '/home/test/.claude/projects', agentDirectory: '/home/test/.arvinui/agents', dailyDirectory: '/home/test/.arvinui/daily' };
     else if (pathname === '/api/profiles') {
       if (request.method() === 'POST') {
         const input = request.postDataJSON();
         const index = profiles.findIndex(item => item.name === input.previousName);
         const old = profiles[index];
         const environment = (old?.environment || []).filter(field => !input.removeKeys?.includes(field.key) && !(field.key in input.env));
-        const profile: ModelProfile = { name: input.name, environment: [...environment, ...Object.entries(input.env).map(([key, value]) => ({ key, secret: true, unset: value === null }))] };
+        const profile: ModelProfile = { name: input.name, ...(input.engine ? { engine: input.engine, connection: input.connection } : {}), environment: [...environment, ...Object.entries(input.env).map(([key, value]) => ({ key, ...(key === 'AGY_LLM_GATEWAY_MODELS' ? { value: String(value) } : {}), secret: key !== 'AGY_LLM_GATEWAY_MODELS', unset: value === null }))] };
         if (index >= 0) profiles.splice(index, 1, profile); else profiles.push(profile);
         for (const item of Object.values(defaults)) if (item.profile === input.previousName) item.profile = input.name;
         body = { profile };
@@ -80,8 +81,13 @@ async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?
     else if (pathname === '/api/projects' || pathname === '/api/projects/refresh') body = { projects: visibleProjects() };
     else if (pathname === '/api/sessions') body = { sessions: visibleSessions() };
     else if (pathname === '/api/prompt-history') body = { history: [] };
+    else if (pathname.endsWith('/commands')) body = { discovered: true, commands: [{ name: 'review', description: '检查项目代码', argumentHint: '<path>' }, { name: 'explain', description: '解释实现', argumentHint: '<path>' }] };
+    else if (pathname.endsWith('/files')) {
+      const query = new URL(request.url()).searchParams.get('q') || '';
+      body = { entries: [{ path: 'src/components/', kind: 'directory' }, { path: 'src/components/Composer.tsx', kind: 'file' }, { path: 'docs/中文 空格.md', kind: 'file' }].filter(entry => entry.path.toLowerCase().includes(query.toLowerCase())), truncated: false };
+    }
     else if (pathname === '/api/runs') body = { runs: [...runs.entries()].filter(([, run]) => run.isRunning).map(([sessionId, run]) => ({ sessionId, runId: run.runId, lastSeq: run.lastSeq, isRunning: true })) };
-    else if (pathname.endsWith('/run')) { const id = pathname.split('/')[3]; body = { session: sessions.find(item => item.id === id), run: runs.get(id) || null }; }
+    else if (pathname.endsWith('/run')) { const id = pathname.split('/')[3]; const item = sessions.find(item => item.id === id); body = { session: item ? summary(item) : undefined, run: runs.get(id) || null }; }
     else if (pathname.endsWith('/messages')) {
       historyRequests += 1;
       const id = pathname.split('/')[3];
@@ -131,7 +137,7 @@ async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?
         if (options.rejectSend) { send({ type: 'error', requestId: command.requestId, message: '模型不可用，请检查配置' }); return; }
         if (options.unknownSend) return;
         const target = sessions.find(item => item.id === command.sessionId)!;
-        Object.assign(target, { title: command.title || target.title, isEmpty: false });
+        Object.assign(target, { title: command.title || target.title, isEmpty: false, lastProfile: command.profile || summary(target).profile });
         const runId = `run-${command.requestId}`;
         const user: DisplayMessage = { id: runId, sessionId: target.id, role: 'user', createdAt: '', blocks: [{ id: `${runId}:0`, kind: 'text', text: command.text }] };
         runs.set(target.id, { runId, requestId: command.requestId, isRunning: true, lastSeq: 2, messages: [user], permissions: [] });
@@ -152,8 +158,9 @@ async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?
       if (command.type === 'chat.abort') {
         const run = runs.get(command.sessionId)!;
         run.isRunning = false;
+        run.stopped = true;
         run.lastSeq += 1;
-        send({ type: 'event', event: { sessionId: command.sessionId, runId: run.runId, seq: run.lastSeq, type: 'run.finished', payload: { success: true } } });
+        send({ type: 'event', event: { sessionId: command.sessionId, runId: run.runId, seq: run.lastSeq, type: 'run.finished', payload: { success: true, stopped: true } } });
       }
     });
   });
@@ -162,7 +169,7 @@ async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?
   await page.goto('/');
   await expect.poll(() => connectionCount).toBeGreaterThan(0);
   await expect(page.locator('.connection-banner')).toHaveCount(0);
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toBeEnabled();
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toBeEnabled();
   return { commands, createdProjects, errors, send, runs, sessions, profiles, defaults, projects, get connectionCount() { return connectionCount; }, get historyRequests() { return historyRequests; }, emit: (event: RunEvent) => send({ type: 'event', event }) };
 }
 
@@ -171,15 +178,444 @@ async function openProjectSettings(page: Page) {
   await page.getByRole('tab', { name: '项目设置', exact: true }).click();
 }
 
+async function startReviewTurn(page: Page, fixture: Awaited<ReturnType<typeof workspace>>) {
+  const input = page.getByRole('combobox', { name: '消息输入' });
+  await input.fill('继续检查阅读和执行体验');
+  await input.press('Enter');
+  await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
+  const run = fixture.runs.get('review')!;
+  return (type: RunEvent['type'], payload: RunEvent['payload']) => {
+    const event = { type, payload, sessionId: 'review', runId: run.runId, seq: ++run.lastSeq } as RunEvent;
+    run.messages = applyMessageEvent(run.messages || [], event);
+    if (event.type === 'run.finished') { run.isRunning = false; run.stopped = event.payload.stopped; run.error = event.payload.error; }
+    fixture.emit(event);
+  };
+}
+
+test('conversation streaming preserves code and table DOM, scroll and copy feedback', async ({ page }) => {
+  const fixture = await workspace(page);
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  const emit = await startReviewTurn(page, fixture);
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => undefined } }));
+  const code = Array.from({ length: 50 }, (_, index) => `const value${index} = "${'readable source '.repeat(14)}";`).join('\n');
+  const columns = Array.from({ length: 12 }, (_, index) => `column${index}`);
+  const content = `\`\`\`ts\n${code}\n\`\`\`\n\n|${columns.join('|')}|\n|${columns.map(() => '---').join('|')}|\n|${columns.join('|')}|\n\n继续回复`;
+  emit('message.start', { message: { id: 'streaming', sessionId: 'review', role: 'assistant', createdAt: '', blocks: [{ id: 'streaming:text', kind: 'text', text: content }] } });
+  const answer = page.locator('[data-message-id="streaming"]');
+  const pre = answer.locator('pre');
+  await expect(pre).toContainText('value49');
+  await answer.getByRole('button', { name: '复制代码' }).click();
+  const codeNode = await pre.elementHandle();
+  const tableNode = await answer.locator('.table-scroll').elementHandle();
+  await codeNode!.evaluate(element => { element.scrollTop = 140; element.scrollLeft = 110; });
+  await tableNode!.evaluate(element => { element.scrollLeft = 90; });
+  emit('block.delta', { messageId: 'streaming', blockId: 'streaming:text', delta: '，不重建已有代码。' });
+  await expect(answer).toContainText('不重建已有代码');
+  expect(await codeNode!.evaluate(element => ({ connected: element.isConnected, top: element.scrollTop, left: element.scrollLeft }))).toEqual({ connected: true, top: 140, left: 110 });
+  expect(await tableNode!.evaluate(element => ({ connected: element.isConnected, left: element.scrollLeft }))).toEqual({ connected: true, left: 90 });
+  await expect(answer.getByRole('button', { name: '已复制' })).toBeVisible();
+  emit('run.finished', { success: true });
+  await expect(pre.locator('.hljs-keyword').first()).toBeAttached();
+  expect(await codeNode!.evaluate(element => ({ connected: element.isConnected, top: element.scrollTop, left: element.scrollLeft }))).toEqual({ connected: true, top: 140, left: 110 });
+  await answer.getByLabel('代码显示选项').click();
+  await answer.getByRole('button', { name: '自动换行' }).click();
+  await expect(answer.locator('.code-block')).toHaveClass(/code-wrapped/);
+  await answer.getByRole('button', { name: '完整展开' }).click();
+  await expect(answer.locator('.code-block')).toHaveClass(/code-expanded/);
+  expect(fixture.errors).toEqual([]);
+});
+
+test('conversation scrolling follows resizing and sending but protects history reading', async ({ page }) => {
+  const fixture = await workspace(page, { manyTurns: true, turnCount: 12 });
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  const scroll = page.locator('.chat-scroll');
+  const gap = () => scroll.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop);
+  await expect.poll(gap).toBeLessThan(2);
+  const input = page.getByRole('combobox', { name: '消息输入' });
+  await input.fill(Array.from({ length: 12 }, (_, index) => `第 ${index + 1} 行草稿`).join('\n'));
+  await expect.poll(gap).toBeLessThan(2);
+  await scroll.evaluate(element => { element.scrollTop = 500; });
+  await expect(page.getByRole('button', { name: '回到最新', exact: true })).toBeVisible();
+  const emit = await startReviewTurn(page, fixture);
+  await expect.poll(gap).toBeLessThan(2);
+  await expect(page.getByRole('button', { name: '复制回复', exact: true })).toHaveCount(12);
+  emit('message.start', { message: { id: 'fresh', sessionId: 'review', role: 'assistant', createdAt: '', blocks: [{ id: 'fresh:text', kind: 'text', text: '最新回复' }] } });
+  await expect(page.locator('[data-message-id="fresh"]')).toBeVisible();
+  await scroll.evaluate(element => { element.scrollTop = 500; });
+  await expect(page.getByRole('button', { name: '回到最新', exact: true })).toBeVisible();
+  emit('block.delta', { messageId: 'fresh', blockId: 'fresh:text', delta: '\n\n' + '持续输出，不打断阅读。'.repeat(100) });
+  await expect(page.getByRole('button', { name: '回到最新', exact: true })).toContainText('有新内容');
+  expect(await scroll.evaluate(element => element.scrollTop)).toBe(500);
+  await input.fill('在读历史时\n继续写草稿\n不移动阅读位置');
+  await expect.poll(() => scroll.evaluate(element => element.scrollTop)).toBe(500);
+  const firstTurn = page.getByRole('navigation', { name: '对话定位' }).getByRole('button', { name: /^第 1 条提问/ });
+  await firstTurn.click();
+  await expect(firstTurn).toHaveAttribute('aria-current', 'location');
+  const position = await scroll.evaluate(element => element.scrollTop);
+  emit('block.delta', { messageId: 'fresh', blockId: 'fresh:text', delta: '\n\n定位期间继续更新。' });
+  await expect(page.locator('[data-message-id="fresh"]')).toContainText('定位期间继续更新');
+  expect(await scroll.evaluate(element => element.scrollTop)).toBe(position);
+  await expect(firstTurn).toHaveAttribute('aria-current', 'location');
+  await page.getByRole('button', { name: '回到最新', exact: true }).click();
+  await expect.poll(gap).toBeLessThan(2);
+  await page.getByRole('button', { name: '停止任务' }).click();
+  await expect(page.getByRole('status').filter({ hasText: '已停止' })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test('conversation late image sizing follows the bottom without moving a history reader', async ({ page }) => {
+  const fixture = await workspace(page, { manyTurns: true });
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  const emit = await startReviewTurn(page, fixture);
+  const releases: Array<() => void> = [];
+  await page.route('**/reading-image-*.svg', async route => {
+    await new Promise<void>(resolve => releases.push(resolve));
+    await route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="#94a3b8"/></svg>' });
+  });
+  const scroll = page.locator('.chat-scroll');
+  emit('message.start', { message: { id: 'images', sessionId: 'review', role: 'assistant', createdAt: '', blocks: [{ id: 'images:text', kind: 'text', text: '![第一张图片](/reading-image-1.svg)' }] } });
+  await expect.poll(() => releases.length).toBe(1);
+  releases[0]();
+  await expect.poll(() => page.getByAltText('第一张图片').evaluate((element: HTMLImageElement) => element.naturalHeight)).toBe(480);
+  await expect.poll(() => scroll.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThan(2);
+  emit('block.delta', { messageId: 'images', blockId: 'images:text', delta: '\n\n![第二张图片](/reading-image-2.svg)' });
+  await expect.poll(() => releases.length).toBe(2);
+  await scroll.evaluate(element => { element.scrollTop = 650; });
+  await expect(page.getByRole('button', { name: '回到最新', exact: true })).toBeVisible();
+  releases[1]();
+  await expect.poll(() => page.getByAltText('第二张图片').evaluate((element: HTMLImageElement) => element.naturalHeight)).toBe(480);
+  expect(await scroll.evaluate(element => element.scrollTop)).toBe(650);
+  expect(fixture.errors).toEqual([]);
+});
+
+test('conversation tool inspection survives growth past the compact step limit', async ({ page }) => {
+  const fixture = await workspace(page);
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  const emit = await startReviewTurn(page, fixture);
+  const tools = Array.from({ length: 5 }, (_, index) => ({ id: `growing-${index}`, toolUseId: `growing-${index}`, kind: 'tool' as const, name: 'Bash', input: { command: `command-${index}` }, status: 'complete' as const, output: `result-${index}` }));
+  emit('message.start', { message: { id: 'growing', sessionId: 'review', role: 'assistant', createdAt: '', blocks: tools } });
+  const turn = page.locator('.conversation-turn').last();
+  await turn.getByRole('button', { name: /command-0/ }).click();
+  await expect(turn.getByText('result-0', { exact: true })).toBeVisible();
+  emit('block.start', { messageId: 'growing', block: { ...tools[0], id: 'growing-5', toolUseId: 'growing-5', status: 'running', input: { command: 'command-5' }, output: undefined } });
+  await expect(turn.locator('.tool-card')).toHaveCount(6);
+  await expect(turn.getByText('result-0', { exact: true })).toBeVisible();
+  emit('run.finished', { success: true });
+  await expect(turn.getByText('result-0', { exact: true })).toBeVisible();
+  expect(fixture.errors).toEqual([]);
+});
+
+test('conversation scroll positions survive switching through an empty draft', async ({ page }) => {
+  const fixture = await workspace(page, { manyTurns: true });
+  const openReview = () => page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  await openReview();
+  const scroll = page.locator('.chat-scroll');
+  await expect(page.locator('[data-message-id="answer-10"]')).toBeAttached();
+  await scroll.evaluate(element => { element.scrollTop = 700; });
+  await expect(page.getByRole('button', { name: '回到最新', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '新建对话', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '今天，想构建什么？' })).toBeVisible();
+  await openReview();
+  await expect.poll(() => scroll.evaluate(element => element.scrollTop)).toBe(700);
+  await page.getByRole('button', { name: '回到最新', exact: true }).click();
+  await page.getByRole('button', { name: '新建对话', exact: true }).click();
+  await openReview();
+  await expect.poll(() => scroll.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThan(2);
+  await expect(page.getByRole('button', { name: '回到最新', exact: true })).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test('conversation groups completed tool work across messages and never hides failed steps', async ({ page }) => {
+  const fixture = await workspace(page);
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  const emit = await startReviewTurn(page, fixture);
+  const tools = Array.from({ length: 7 }, (_, index) => ({ id: `step-${index}`, toolUseId: `step-${index}`, kind: 'tool' as const, name: 'Bash', input: { command: `task-${index}` }, status: index === 0 ? 'error' as const : index === 6 ? 'running' as const : 'complete' as const, output: index === 0 ? 'failed command' : 'done' }));
+  emit('message.start', { message: { id: 'process', sessionId: 'review', role: 'assistant', createdAt: '', blocks: [{ id: 'thinking', kind: 'thinking', text: '先检查边界\n现在验证工具调用' }] } });
+  await expect(page.locator('.running-note')).toHaveText('思考中');
+  emit('message.complete', { message: { id: 'process', sessionId: 'review', role: 'assistant', createdAt: '', blocks: tools } });
+  await expect(page.locator('.running-note')).toHaveText('正在执行工具');
+  await expect(page.locator('.tool-card.error').getByRole('button')).toBeVisible();
+  emit('permission.request', { request: { requestId: 'confirmation', sessionId: 'review', toolUseId: 'step-6', toolName: 'Bash', input: { command: 'task-6' } } });
+  await expect(page.locator('.running-note')).toHaveText('等待你的确认');
+  await expect(page.getByRole('region', { name: '工具权限确认' })).toBeVisible();
+  emit('permission.resolved', { requestId: 'confirmation', allow: true });
+  emit('tool.result', { toolUseId: 'step-6', output: 'done', isError: false });
+  emit('message.start', { message: { id: 'final', sessionId: 'review', role: 'assistant', createdAt: '', blocks: [{ id: 'final:text', kind: 'text', text: '最终结论保持展开。' }] } });
+  await expect(page.locator('.running-note')).toHaveText('正在回复');
+  emit('run.finished', { success: true });
+  const turn = page.locator('.conversation-turn').last();
+  await expect(turn.locator('.process-toggle')).toHaveAttribute('aria-expanded', 'false');
+  await expect(turn.getByText('最终结论保持展开。')).toBeVisible();
+  await expect(turn.locator('.tool-card.error').getByRole('button')).toBeVisible();
+  await expect(turn.locator('.tool-card.complete').first()).not.toBeVisible();
+  await turn.locator('.process-toggle').click();
+  await turn.getByRole('button', { name: '展开全部 7 步' }).click();
+  await expect(turn.locator('.tool-card')).toHaveCount(7);
+  expect(fixture.errors).toEqual([]);
+});
+
+test('conversation preserves manually expanded tools after completion and fits dark mobile layouts', async ({ page }, testInfo) => {
+  const fixture = await workspace(page);
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  const emit = await startReviewTurn(page, fixture);
+  emit('message.start', { message: { id: 'work', sessionId: 'review', role: 'assistant', createdAt: '', blocks: [{ id: 'inspect', toolUseId: 'inspect', kind: 'tool', name: 'Read', input: { file_path: 'src/App.tsx' }, status: 'complete', output: '保持当前展开的工具输出' }] } });
+  const turn = page.locator('.conversation-turn').last();
+  await turn.getByRole('button', { name: /读取文件/ }).click();
+  await expect(turn.getByText('保持当前展开的工具输出', { exact: true })).toBeVisible();
+  emit('message.start', { message: { id: 'result', sessionId: 'review', role: 'assistant', createdAt: '', blocks: [{ id: 'result:text', kind: 'text', text: '## 检查完成\n\n过程展开状态会保留。\n\n```python\ndef greet(name):\n    return f"Hello, {name}"\n```' }] } });
+  emit('run.finished', { success: true });
+  await expect(turn.locator('.process-toggle')).toHaveAttribute('aria-expanded', 'true');
+  await expect(turn.getByText('保持当前展开的工具输出', { exact: true })).toBeVisible();
+  await expect(turn.locator('.hljs-keyword').first()).toBeAttached();
+  await page.screenshot({ path: testInfo.outputPath('conversation-light.png'), fullPage: true });
+  await page.getByRole('button', { name: '外观主题' }).click();
+  await page.getByRole('menuitemradio', { name: /^深色/ }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await expect(turn.getByRole('button', { name: '复制代码' })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('conversation-dark-mobile.png'), fullPage: true });
+  expect(fixture.errors).toEqual([]);
+});
+
+test('composer lists engine skills before the first message and never offers new or model actions', async ({ page }) => {
+  const fixture = await workspace(page);
+  const input = page.getByRole('combobox', { name: '消息输入' });
+  await input.fill('/');
+  await expect(page.getByRole('option', { name: /\/review/ })).toBeVisible();
+  await expect(page.getByRole('option', { name: /^\/new\b/ })).toHaveCount(0);
+  await expect(page.getByRole('option', { name: /^\/model\b/ })).toHaveCount(0);
+  await input.fill('/rev');
+  await expect(page.getByRole('option', { name: /\/review/ })).toBeVisible();
+  await input.press('Enter');
+  await expect(input).toHaveValue('/review ');
+  expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
+  expect(fixture.createdProjects).toHaveLength(0);
+  await input.fill('/model');
+  await input.press('Enter');
+  await expect(page.getByRole('menu', { name: '模型与推理强度' })).toHaveCount(0);
+  await expect(input).toHaveValue('/model');
+  await input.fill('/new');
+  await input.press('Enter');
+  await expect(input).toHaveValue('/new');
+  expect(fixture.createdProjects).toHaveLength(0);
+  await page.reload();
+  await input.fill('/rev');
+  await expect(page.getByRole('option', { name: /\/review/ })).toBeVisible();
+  expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
+  await input.fill('/review src');
+  await input.press('Enter');
+  await expect.poll(() => fixture.commands.filter(command => command.type === 'chat.send').length).toBe(1);
+  expect(fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ text: '/review src' });
+});
+
+test('composer file references support folders, spaces, undo and keyboard selection', async ({ page }, testInfo) => {
+  const fixture = await workspace(page);
+  const input = page.getByRole('combobox', { name: '消息输入' });
+  await input.fill('参考 @com');
+  await expect(page.getByRole('option', { name: /src\/components\// }).first()).toBeVisible();
+  await input.press('Tab');
+  await expect(input).toHaveValue('参考 @"src/components/" ');
+  await input.press('ControlOrMeta+z');
+  await expect(input).toHaveValue('参考 @com');
+  await input.fill('检查 @docs');
+  await expect(page.getByRole('option', { name: /中文 空格/ })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('file-completion-light.png') });
+  await input.press('Enter');
+  await expect(input).toHaveValue('检查 @"docs/中文 空格.md" ');
+  expect(fixture.createdProjects).toHaveLength(0);
+  await input.press('Shift+Enter');
+  await expect(input).toHaveValue('检查 @"docs/中文 空格.md" \n');
+  await input.press('Enter');
+  await expect.poll(() => fixture.commands.filter(command => command.type === 'chat.send').length).toBe(1);
+});
+
+test('composer preserves text around a mid-draft completion and respects IME and repeated Enter', async ({ page }) => {
+  const fixture = await workspace(page);
+  const input = page.getByRole('combobox', { name: '消息输入' });
+  await input.fill('检查 @components 后面的文字');
+  await input.press('Home');
+  for (let step = 0; step < 7; step++) await input.press('ArrowRight');
+  await expect(page.getByRole('option', { name: /src\/components\// }).first()).toBeVisible();
+  await input.press('Enter');
+  await expect(input).toHaveValue('检查 @"src/components/" 后面的文字');
+  await input.fill('/rev');
+  await input.dispatchEvent('compositionstart');
+  await expect(page.getByRole('listbox')).toHaveCount(0);
+  await input.dispatchEvent('keydown', { key: 'Enter', isComposing: true, keyCode: 229, bubbles: true });
+  expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
+  await input.dispatchEvent('compositionend');
+  await expect(page.getByRole('option', { name: /\/review/ })).toBeVisible();
+  await input.press('Escape');
+  await expect(page.getByRole('listbox')).toHaveCount(0);
+  await input.fill('下一条问题');
+  await input.dispatchEvent('keydown', { key: 'Enter', repeat: true, bubbles: true });
+  expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
+});
+
+test('composer expands in dark and narrow layouts and daily chat never searches project files', async ({ page }, testInfo) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await workspace(page);
+  const input = page.getByRole('combobox', { name: '消息输入' });
+  await input.fill('一份较长的任务草稿');
+  await page.getByRole('button', { name: '展开输入框' }).click();
+  await expect(input).toHaveValue('一份较长的任务草稿');
+  await expect(page.getByRole('button', { name: '收起输入框' })).toBeVisible();
+  await input.fill('/');
+  await expect(page.getByRole('listbox', { name: '命令候选' })).toBeVisible();
+  const bounds = await page.locator('.composer-completions').boundingBox();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
+  expect(bounds!.y).toBeGreaterThanOrEqual(0);
+  expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(844);
+  await page.screenshot({ path: testInfo.outputPath('commands-mobile-dark.png') });
+  await input.press('Escape');
+  await input.press('Escape');
+  await expect(page.getByRole('button', { name: '展开输入框' })).toBeVisible();
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.getByRole('tab', { name: '日常', exact: true }).click();
+  let fileRequests = 0;
+  page.on('request', request => { if (request.url().includes('/files?')) fileRequests += 1; });
+  await page.getByRole('button', { name: '新建日常会话', exact: true }).click();
+  await page.getByRole('combobox', { name: '消息输入' }).fill('@');
+  await expect(page.getByText('日常会话没有文件工具，请在项目会话中引用文件或目录')).toBeVisible();
+  expect(fileRequests).toBe(0);
+});
+
+test('user messages copy their full text rather than a folded preview', async ({ page }) => {
+  await page.addInitScript(() => { Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text: string) => { (window as unknown as { copied: string }).copied = text; } } }); });
+  await workspace(page);
+  await page.getByText('梳理会话与流式消息流程', { exact: true }).click();
+  const longText = '完整原文'.repeat(300);
+  await page.route('**/api/sessions/review/messages?**', route => route.fulfill({ json: { messages: [{ id: 'long-user', sessionId: 'review', role: 'user', createdAt: '', blocks: [{ id: 'long-text', kind: 'text', text: longText }] }], total: 1, hasMore: false, offset: 1, run: null } }));
+  await page.reload();
+  await expect(page.locator('.user-bubble')).toContainText('展开');
+  await page.locator('.user-bubble').hover();
+  await page.getByRole('button', { name: '复制消息', exact: true }).click();
+  await expect(page.getByRole('button', { name: '已复制', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { copied: string }).copied)).toBe(longText);
+});
+
+test('composer ignores stale search responses and preserves drafts on lookup failures', async ({ page }) => {
+  const fixture = await workspace(page);
+  let release = () => {};
+  let started = false;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/projects/alpha/files?**', async route => {
+    const query = new URL(route.request().url()).searchParams.get('q');
+    if (query === 'slow') {
+      started = true;
+      await pending;
+      await route.fulfill({ json: { entries: [{ path: 'slow-old.ts', kind: 'file' }], truncated: false } }).catch(() => {});
+    } else if (query === 'fail') await route.fulfill({ status: 503, json: { error: '目录暂不可访问，请稍后重试' } });
+    else await route.fulfill({ json: { entries: [{ path: 'fast-new.ts', kind: 'file' }], truncated: false } });
+  });
+  const input = page.getByRole('combobox', { name: '消息输入' });
+  await input.fill('检查 @slow');
+  await expect.poll(() => started).toBe(true);
+  await input.fill('检查 @fast');
+  await expect(page.getByRole('option', { name: /fast-new/ })).toBeVisible();
+  release();
+  await expect(page.getByRole('option', { name: /slow-old/ })).toHaveCount(0);
+  await input.fill('检查 @fail');
+  await expect(page.getByText('目录暂不可访问，请稍后重试')).toBeVisible();
+  await input.press('Enter');
+  await expect(input).toHaveValue('检查 @fail');
+  expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
+  await input.press('Escape');
+  await expect(page.getByRole('listbox')).toHaveCount(0);
+});
+
+test('composer shows empty discovery honestly and refreshes skills after changing models', async ({ page }) => {
+  const fixture = await workspace(page);
+  let calls = 0;
+  await page.route('**/api/projects/alpha/commands?**', route => {
+    calls += 1;
+    const profile = new URL(route.request().url()).searchParams.get('profile');
+    return route.fulfill({ json: profile === 'gateway-model' ? { discovered: true, commands: [{ name: 'gateway-skill', description: '网关技能', argumentHint: '' }] } : { commands: [], discovered: true } });
+  });
+  const input = page.getByRole('combobox', { name: '消息输入' });
+  await input.fill('/');
+  await expect(page.getByText('当前引擎未发现可调用的技能或命令，请检查 CLI 的技能安装与项目配置')).toBeVisible();
+  await expect(page.getByRole('option')).toHaveCount(0);
+  expect(fixture.createdProjects).toHaveLength(0);
+  await input.press('Escape');
+  await page.getByRole('button', { name: '模型与推理强度' }).click();
+  await page.getByRole('menuitemradio', { name: 'gateway-model' }).click();
+  await input.fill('/gateway');
+  await expect(page.getByRole('option', { name: /gateway-skill/ })).toBeVisible();
+  expect(calls).toBe(2);
+  expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
+});
+
+test('composer shares discovery while typing and can retry failure without sending a message', async ({ page }, testInfo) => {
+  const fixture = await workspace(page);
+  let calls = 0;
+  let finish = () => {};
+  const wait = new Promise<void>(resolve => { finish = resolve; });
+  await page.route('**/api/projects/alpha/commands?**', async route => {
+    calls += 1;
+    if (calls === 1) {
+      await wait;
+      await route.fulfill({ status: 400, json: { error: 'CLI 暂时不可用，请重新打开 / 菜单' } });
+    } else await route.fulfill({ json: { discovered: true, commands: [{ name: 'docx', description: '处理 Word 文档', argumentHint: '<file>' }, { name: 'plugin:review', description: '插件代码检查', argumentHint: '' }] } });
+  });
+  const input = page.getByRole('combobox', { name: '消息输入' });
+  await input.fill('/');
+  await expect(page.getByText('正在读取引擎技能…')).toBeVisible();
+  await expect.poll(() => calls).toBe(1);
+  await input.pressSequentially('doc');
+  expect(calls).toBe(1);
+  finish();
+  await expect(page.getByText('CLI 暂时不可用，请重新打开 / 菜单')).toBeVisible();
+  await expect(page.getByRole('option')).toHaveCount(0);
+  await input.press('Escape');
+  await input.fill('/docx');
+  await expect(page.getByRole('option', { name: /\/docx/ })).toBeVisible();
+  expect(calls).toBe(2);
+  expect(fixture.createdProjects).toHaveLength(0);
+  expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
+  await input.fill('/');
+  await expect(page.getByRole('option', { name: /plugin:review/ })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('skills-menu.png') });
+});
+
+test('user message copy failure is visible and does not change the message', async ({ page }) => {
+  await page.addInitScript(() => { Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('clipboard unavailable'); } } }); });
+  await workspace(page);
+  await page.getByText('梳理会话与流式消息流程', { exact: true }).click();
+  await page.locator('.user-bubble').hover();
+  await page.getByRole('button', { name: '复制消息', exact: true }).click();
+  await expect(page.getByText('请手动复制', { exact: true })).toBeVisible();
+  await expect(page.locator('.user-bubble')).toHaveText('检查会话恢复与工具调用，优先修复影响体验的问题。');
+});
+
+test.describe('touch composer', () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+  test('tap selects references without losing focus and user copy actions remain visible', async ({ page }) => {
+    await workspace(page);
+    const input = page.getByRole('combobox', { name: '消息输入' });
+    await input.fill('检查 @docs');
+    await page.getByRole('option', { name: /中文 空格/ }).tap();
+    await expect(input).toHaveValue('检查 @"docs/中文 空格.md" ');
+    await expect(input).toBeFocused();
+    await page.getByRole('button', { name: '打开侧栏' }).tap();
+    await page.getByText('梳理会话与流式消息流程', { exact: true }).tap();
+    await expect(page.locator('.user-message-actions')).toHaveCSS('opacity', '1');
+    await expect(page.getByRole('button', { name: '复制消息', exact: true })).toBeVisible();
+  });
+});
+
 test('desktop workspace, saved drafts, themes and keyboard navigation', async ({ page }, testInfo) => {
   const fixture = await workspace(page);
   await expect(page.getByRole('heading', { name: '今天，想构建什么？' })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('desktop-light.png'), fullPage: true });
   await page.getByRole('button', { name: '了解这个项目' }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue(/请先阅读这个项目/);
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue(/请先阅读这个项目/);
   expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
   await page.reload();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue(/请先阅读这个项目/);
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue(/请先阅读这个项目/);
   await page.getByRole('button', { name: '外观主题' }).click();
   await page.getByRole('menuitemradio', { name: /^深色/ }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
@@ -261,19 +697,19 @@ test('new conversation clicks open one reusable local draft without creating his
   });
   await page.getByRole('button', { name: '新建对话', exact: true }).click();
   await expect(page.getByRole('heading', { name: '今天，想构建什么？' })).toBeVisible();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toBeFocused();
-  await page.getByRole('textbox', { name: '消息输入' }).fill('未发送的项目草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toBeFocused();
+  await page.getByRole('combobox', { name: '消息输入' }).fill('未发送的项目草稿');
   for (let click = 0; click < 3; click++) await page.getByRole('button', { name: '新建对话', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('未发送的项目草稿');
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toBeFocused();
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('未发送的项目草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toBeFocused();
   await expect(page.locator('.session-row')).toHaveCount(rows);
   await page.reload();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('未发送的项目草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('未发送的项目草稿');
   await page.getByRole('button', { name: '刷新 Claude 历史' }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('未发送的项目草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('未发送的项目草稿');
   await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
   await page.getByRole('button', { name: '新建对话', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('未发送的项目草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('未发送的项目草稿');
   await page.getByRole('button', { name: '历史会话', exact: true }).click();
   await expect(page.locator('.history-open')).toHaveCount(fixture.sessions.length);
   await page.getByRole('button', { name: '关闭历史会话' }).click();
@@ -298,7 +734,7 @@ test('first send creates once and carries temporary model, effort and permission
   const pending = new Promise<void>(resolve => { release = resolve; });
   let creates = 0;
   await page.route('**/api/projects/alpha/sessions', async route => { creates++; await pending; await route.fallback(); });
-  const input = page.getByRole('textbox', { name: '消息输入' });
+  const input = page.getByRole('combobox', { name: '消息输入' });
   await input.fill('第一条真正发送的消息');
   await input.press('Enter');
   await expect.poll(() => creates).toBe(1);
@@ -307,7 +743,7 @@ test('first send creates once and carries temporary model, effort and permission
   await input.fill('发送等待期间继续写的内容');
   release();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('发送等待期间继续写的内容');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('发送等待期间继续写的内容');
   await expect(page.getByRole('button', { name: '第一条真正发送的消息', exact: true })).toBeVisible();
   expect(fixture.createdProjects).toEqual(['alpha']);
   expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(1);
@@ -348,16 +784,16 @@ test('older empty records disappear from lists but drafts, pinned, renamed and t
 test('new drafts in separate projects remain independent and recover without server records', async ({ page }) => {
   const fixture = await workspace(page);
   await page.getByRole('button', { name: '新建对话', exact: true }).click();
-  await page.getByRole('textbox', { name: '消息输入' }).fill('第一个项目的草稿');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('第一个项目的草稿');
   await page.getByRole('button', { name: '项目操作：design-system' }).click();
   await page.getByRole('menuitem', { name: '新建对话', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('');
-  await page.getByRole('textbox', { name: '消息输入' }).fill('第二个项目的草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('第二个项目的草稿');
   await page.reload();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('第二个项目的草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('第二个项目的草稿');
   await page.getByRole('button', { name: '项目操作：arvinui' }).click();
   await page.getByRole('menuitem', { name: '新建对话', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('第一个项目的草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('第一个项目的草稿');
   expect(fixture.createdProjects).toEqual([]);
   expect(fixture.sessions).toHaveLength(3);
 });
@@ -365,10 +801,10 @@ test('new drafts in separate projects remain independent and recover without ser
 test('a rejected first send retains its draft and retry does not create another session', async ({ page }) => {
   const fixture = await workspace(page, { rejectSend: true });
   await page.getByRole('button', { name: '新建对话', exact: true }).click();
-  await page.getByRole('textbox', { name: '消息输入' }).fill('模型报错也不能丢草稿');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('模型报错也不能丢草稿');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('alert')).toContainText('模型不可用');
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('模型报错也不能丢草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('模型报错也不能丢草稿');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect.poll(() => fixture.commands.filter(command => command.type === 'chat.send').length).toBe(2);
   expect(fixture.createdProjects).toEqual(['alpha']);
@@ -382,7 +818,7 @@ test('navigating away while creating does not pull the user back into the pendin
   const pending = new Promise<void>(resolve => { release = resolve; });
   let creates = 0;
   await page.route('**/api/projects/alpha/sessions', async route => { creates++; await pending; await route.fallback(); });
-  await page.getByRole('textbox', { name: '消息输入' }).fill('在后台开始新对话');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('在后台开始新对话');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect.poll(() => creates).toBe(1);
   await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
@@ -394,17 +830,17 @@ test('navigating away while creating does not pull the user back into the pendin
 
 test('daily and project spaces keep independent selections and drafts across reloads', async ({ page }, testInfo) => {
   const fixture = await workspace(page);
-  await page.getByRole('textbox', { name: '消息输入' }).fill('项目草稿，不应带到日常');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('项目草稿，不应带到日常');
   await page.getByRole('tab', { name: '日常', exact: true }).click();
   await expect(page.getByRole('heading', { name: '随时聊，不必先选项目。' })).toBeVisible();
   await page.getByRole('button', { name: '新建日常会话', exact: true }).click();
   await expect(page.getByRole('heading', { name: '今天，想聊点什么？' })).toBeVisible();
   await expect(page.getByRole('button', { name: '权限模式', exact: true })).toHaveCount(0);
   await expect(page.getByText('无文件、终端和联网工具', { exact: true })).toBeVisible();
-  await page.getByRole('textbox', { name: '消息输入' }).fill('日常问题草稿');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('日常问题草稿');
   await page.reload();
   await expect(page.getByRole('tab', { name: '日常', exact: true })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('日常问题草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('日常问题草稿');
   await page.screenshot({ path: testInfo.outputPath('daily-light.png'), fullPage: true });
   await page.getByRole('button', { name: '工作台设置' }).click();
   await page.getByRole('tab', { name: '日常默认', exact: true }).click();
@@ -412,16 +848,16 @@ test('daily and project spaces keep independent selections and drafts across rel
   await expect(page.getByRole('combobox', { name: '权限', exact: true })).toBeDisabled();
   await page.getByRole('button', { name: '关闭设置' }).click();
   await page.getByRole('tab', { name: '项目', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('项目草稿，不应带到日常');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('项目草稿，不应带到日常');
   await page.getByRole('tab', { name: '日常', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('日常问题草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('日常问题草稿');
   expect(fixture.sessions.filter(session => session.projectId === null)).toHaveLength(0);
   expect(fixture.errors).toEqual([]);
 });
 
 test('an outdated backend daily route shows restart guidance and can recover after restart', async ({ page }) => {
   const fixture = await workspace(page);
-  await page.getByRole('textbox', { name: '消息输入' }).fill('保留原项目草稿');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('保留原项目草稿');
   let createRequests = 0;
   await page.route('**/api/daily/sessions', async route => {
     createRequests += 1;
@@ -430,7 +866,7 @@ test('an outdated backend daily route shows restart guidance and can recover aft
   await page.getByRole('tab', { name: '日常', exact: true }).click();
   await page.getByRole('button', { name: '新建日常会话', exact: true }).click();
   expect(createRequests).toBe(0);
-  await page.getByRole('textbox', { name: '消息输入' }).fill('保留未发送的日常问题');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('保留未发送的日常问题');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('alert')).toContainText('当前后端未提供 /api/daily/sessions 接口');
   await expect(page.getByRole('alert')).toContainText('停止并重新启动后端');
@@ -438,12 +874,12 @@ test('an outdated backend daily route shows restart guidance and can recover aft
   expect(fixture.sessions.filter(session => session.projectId === null)).toHaveLength(0);
   await expect(page.getByRole('button', { name: '新建日常会话', exact: true })).toBeEnabled();
   await page.unroute('**/api/daily/sessions');
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('保留未发送的日常问题');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('保留未发送的日常问题');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
   await page.getByRole('tab', { name: '项目', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('保留原项目草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('保留原项目草稿');
   expect(fixture.errors).toEqual([]);
 });
 
@@ -455,7 +891,7 @@ test('HTML from an unavailable profiles endpoint fails clearly instead of corrup
   expect(fixture.errors).toEqual([]);
   await page.unroute('**/api/profiles');
   await page.reload();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toBeEnabled();
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toBeEnabled();
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
@@ -488,7 +924,7 @@ test('temporary session permissions survive turns but not switching or reload, a
   await page.getByRole('menuitemradio', { name: /^计划模式 / }).click();
   await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('计划模式 · 临时');
   for (const text of ['临时权限检查', '保持临时权限']) {
-    await page.getByRole('textbox', { name: '消息输入' }).fill(text);
+    await page.getByRole('combobox', { name: '消息输入' }).fill(text);
     await page.getByRole('button', { name: '发送消息' }).click();
     await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
     expect(fixture.commands.filter(command => command.type === 'chat.send').at(-1)).toMatchObject({ permissionMode: 'plan' });
@@ -511,13 +947,13 @@ test('temporary session permissions survive turns but not switching or reload, a
 
 test('temporary full access needs consent, cancellation is safe and later turns do not re-prompt', async ({ page }, testInfo) => {
   const fixture = await workspace(page);
-  await page.getByRole('textbox', { name: '消息输入' }).fill('保留权限草稿');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('保留权限草稿');
   await page.getByRole('button', { name: '会话访问权限' }).click();
   await page.getByRole('menuitemradio', { name: /^完全访问 / }).click();
   await expect(page.getByRole('button', { name: '开启完全访问', exact: true })).toBeDisabled();
   await page.getByRole('button', { name: '取消', exact: true }).click();
   await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('标准权限');
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('保留权限草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('保留权限草稿');
   await page.getByRole('button', { name: '会话访问权限' }).click();
   await page.getByRole('menuitemradio', { name: /^完全访问 / }).click();
   await page.getByRole('checkbox', { name: '我理解风险，并允许当前打开的会话临时使用完全访问' }).check();
@@ -527,7 +963,7 @@ test('temporary full access needs consent, cancellation is safe and later turns 
   await expect(page.getByText('完全访问已开启', { exact: false })).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath('full-access-without-banner.png'), fullPage: true });
   for (const text of ['确认后的临时完全访问', '连续一轮无需再次确认']) {
-    await page.getByRole('textbox', { name: '消息输入' }).fill(text);
+    await page.getByRole('combobox', { name: '消息输入' }).fill(text);
     await page.getByRole('button', { name: '发送消息' }).click();
     await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
     expect(fixture.commands.filter(command => command.type === 'chat.send').at(-1)).toMatchObject({ permissionMode: 'bypassPermissions', confirmFullAccess: true });
@@ -540,7 +976,7 @@ test('temporary full access needs consent, cancellation is safe and later turns 
   await page.getByRole('button', { name: '会话访问权限' }).click();
   await page.getByRole('menuitemradio', { name: /^标准权限 / }).click();
   await expect(page.getByText('完全访问已开启', { exact: false })).toHaveCount(0);
-  await page.getByRole('textbox', { name: '消息输入' }).fill('下一轮限制权限');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('下一轮限制权限');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
   expect(fixture.commands.filter(command => command.type === 'chat.send').at(-1)).toMatchObject({ permissionMode: 'default' });
@@ -555,7 +991,7 @@ test('explicit lower permissions override full-access defaults and can return to
   await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('完全访问');
   await page.getByRole('button', { name: '会话访问权限' }).click();
   await page.getByRole('menuitemradio', { name: /^标准权限 / }).click();
-  await page.getByRole('textbox', { name: '消息输入' }).fill('显式降低权限');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('显式降低权限');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
   expect(fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ permissionMode: 'default' });
@@ -563,16 +999,16 @@ test('explicit lower permissions override full-access defaults and can return to
   await page.getByRole('button', { name: '会话访问权限' }).click();
   await page.getByRole('menuitemradio', { name: /^跟随项目默认 / }).click();
   await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('完全访问');
-  await page.getByRole('textbox', { name: '消息输入' }).fill('使用项目默认权限');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('使用项目默认权限');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
   expect(fixture.commands.filter(command => command.type === 'chat.send').at(-1)).not.toHaveProperty('permissionMode');
   await page.getByRole('tab', { name: '日常', exact: true }).click();
   await page.getByRole('button', { name: '新建对话', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toBeEnabled();
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toBeEnabled();
   await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveCount(0);
   await expect(page.getByText('完全访问已开启', { exact: false })).toHaveCount(0);
-  await page.getByRole('textbox', { name: '消息输入' }).fill('日常问答不继承临时权限');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('日常问答不继承临时权限');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
   expect(fixture.commands.filter(command => command.type === 'chat.send').at(-1)).not.toHaveProperty('permissionMode');
@@ -588,7 +1024,7 @@ test('changing temporary permissions during a run preserves its pending approval
   expect(fixture.commands.filter(command => command.type === 'chat.abort')).toHaveLength(0);
   expect(fixture.runs.get('new')?.runId).toBe('active');
   await page.getByRole('button', { name: '停止任务' }).click();
-  await page.getByRole('textbox', { name: '消息输入' }).fill('下一轮采用计划模式');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('下一轮采用计划模式');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
   expect(fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ permissionMode: 'plan' });
@@ -667,10 +1103,10 @@ test('the model menu contains only models and effort and switches a conversation
   fixture.profiles.push({ name: '另一个模型', environment: [] });
   await page.reload();
   await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toBeEnabled();
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toBeEnabled();
   const messages = await page.locator('.message').count();
   expect(messages).toBeGreaterThan(0);
-  await page.getByRole('textbox', { name: '消息输入' }).fill('保留这个草稿');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('保留这个草稿');
   await page.getByRole('button', { name: '模型与推理强度' }).click();
   await expect(page.getByRole('menu').getByRole('group')).toHaveCount(2);
   await expect(page.getByRole('group', { name: '模型', exact: true })).toBeVisible();
@@ -678,14 +1114,14 @@ test('the model menu contains only models and effort and switches a conversation
   await page.getByRole('menuitemradio', { name: '另一个模型', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByRole('button', { name: '模型与推理强度' })).toContainText('另一个模型');
-  expect(fixture.sessions.find(session => session.id === 'review')!.profile).toBe('默认模型');
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('保留这个草稿');
+  await expect.poll(() => fixture.sessions.find(session => session.id === 'review')!.lastProfile).toBe('另一个模型');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('保留这个草稿');
   await expect(page.locator('.message')).toHaveCount(messages);
   await page.reload();
-  await expect(page.getByRole('button', { name: '模型与推理强度' })).toContainText('默认模型');
+  await expect(page.getByRole('button', { name: '模型与推理强度' })).toContainText('另一个模型');
   await page.getByRole('button', { name: '模型与推理强度' }).click();
-  await expect(page.getByRole('menuitemradio', { name: '另一个模型', exact: true })).toHaveAttribute('aria-checked', 'false');
-  await expect(page.getByRole('menuitemradio', { name: '默认模型', exact: true })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('menuitemradio', { name: '另一个模型', exact: true })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('menuitemradio', { name: '默认模型', exact: true })).toHaveAttribute('aria-checked', 'false');
   expect(fixture.errors).toEqual([]);
 });
 
@@ -712,7 +1148,7 @@ test('switching sessions also changes the project used for new conversations', a
   expect(fixture.createdProjects).toEqual([]);
   await page.reload();
   await expect(page.locator('.topbar-title')).toContainText('design-system');
-  await page.getByRole('textbox', { name: '消息输入' }).fill('在组件库开始新任务');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('在组件库开始新任务');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect.poll(() => fixture.createdProjects).toEqual(['beta']);
   expect(fixture.errors).toEqual([]);
@@ -720,7 +1156,7 @@ test('switching sessions also changes the project used for new conversations', a
 
 test('a send is acknowledged once and stop remains available', async ({ page }) => {
   const fixture = await workspace(page);
-  const input = page.getByRole('textbox', { name: '消息输入' });
+  const input = page.getByRole('combobox', { name: '消息输入' });
   await input.fill('检查项目');
   await input.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', isComposing: true });
   expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
@@ -736,7 +1172,7 @@ test('a send is acknowledged once and stop remains available', async ({ page }) 
 
 test('rejected sends keep the draft and errors can be dismissed', async ({ page }) => {
   const fixture = await workspace(page, { rejectSend: true });
-  const input = page.getByRole('textbox', { name: '消息输入' });
+  const input = page.getByRole('combobox', { name: '消息输入' });
   await input.fill('不要丢失我的输入');
   await input.press('Enter');
   await expect(page.getByRole('alert')).toContainText('模型不可用');
@@ -749,11 +1185,11 @@ test('rejected sends keep the draft and errors can be dismissed', async ({ page 
 test('disconnect does not automatically resend a potentially accepted command', async ({ page }) => {
   const fixture = await workspace(page, { disconnectOnSend: true });
   const connectionsBeforeSend = fixture.connectionCount;
-  await page.getByRole('textbox', { name: '消息输入' }).fill('保留这个任务');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('保留这个任务');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect.poll(() => fixture.commands.filter(command => command.type === 'chat.send').length).toBe(1);
   await expect.poll(() => fixture.connectionCount).toBeGreaterThan(connectionsBeforeSend);
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('保留这个任务');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('保留这个任务');
   expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(1);
 });
 
@@ -796,7 +1232,7 @@ test('mobile layout fits the viewport and exposes the project drawer', async ({ 
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
 });
 
-test('temporary model and effort choices last for this open conversation only', async ({ page }, testInfo) => {
+test('model choices survive switching and reload while effort remains temporary', async ({ page }, testInfo) => {
   const fixture = await workspace(page);
   await page.getByRole('button', { name: '模型与推理强度' }).click();
   await page.screenshot({ path: testInfo.outputPath('model-menu.png'), fullPage: true });
@@ -806,33 +1242,34 @@ test('temporary model and effort choices last for this open conversation only', 
   await page.getByRole('button', { name: '模型与推理强度' }).click();
   await page.getByRole('menuitemradio', { name: /^High / }).click();
   await expect(page.getByRole('button', { name: '模型与推理强度' })).toContainText('gateway-model · High');
-  await page.getByRole('textbox', { name: '消息输入' }).fill('使用临时模型');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('使用临时模型');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
-  expect(fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ profile: 'gateway-model', effort: 'high' });
+  expect(fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ effort: 'high' });
+  expect(fixture.sessions.find(session => session.id === 'new')?.lastProfile).toBe('gateway-model');
   await expect(page.getByRole('button', { name: '模型与推理强度' })).toContainText('gateway-model · High');
   await page.getByRole('button', { name: '停止任务' }).click();
   await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
   await expect(page.getByRole('button', { name: '模型与推理强度' })).toHaveText('默认模型');
   await page.getByRole('button', { name: '使用临时模型', exact: true }).click();
-  await expect(page.getByRole('button', { name: '模型与推理强度' })).toHaveText('默认模型');
+  await expect(page.getByRole('button', { name: '模型与推理强度' })).toHaveText('gateway-model');
   await page.reload();
-  await expect(page.getByRole('button', { name: '模型与推理强度' })).toHaveText('默认模型');
+  await expect(page.getByRole('button', { name: '模型与推理强度' })).toHaveText('gateway-model');
 });
 
-test('model choices need no metadata writes and work even when metadata saves fail', async ({ page }) => {
+test('failed model memory saves are visible and the explicit choice can still be sent', async ({ page }) => {
   const fixture = await workspace(page, { rejectPreferences: true });
   let writes = 0;
   page.on('request', request => { if (request.method() === 'PATCH' && request.url().includes('/api/sessions/')) writes += 1; });
   await page.getByRole('button', { name: '模型与推理强度' }).click();
   await page.getByRole('menuitemradio', { name: 'gateway-model', exact: true }).click();
   await expect(page.getByRole('button', { name: '模型与推理强度' })).toContainText('gateway-model');
-  await expect(page.getByRole('alert')).toHaveCount(0);
-  await page.getByRole('textbox', { name: '消息输入' }).fill('不用保存会话模型');
+  await expect(page.getByRole('alert')).toContainText('模型选择未保存');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('不用保存会话模型');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
   expect(fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ profile: 'gateway-model' });
-  expect(writes).toBe(0);
+  expect(writes).toBe(1);
 });
 
 test('a failed pin does not block sending with unchanged model permissions', async ({ page }) => {
@@ -840,7 +1277,7 @@ test('a failed pin does not block sending with unchanged model permissions', asy
   await page.getByRole('button', { name: '会话操作：新会话', exact: true }).click();
   await page.getByRole('menuitem', { name: '置顶会话', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('保存偏好暂时失败');
-  await page.getByRole('textbox', { name: '消息输入' }).fill('正常发送，不更改权限');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('正常发送，不更改权限');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
   expect(fixture.sessions.find(session => session.id === 'new')!.permissionMode).toBe('default');
@@ -854,7 +1291,7 @@ test('sending refreshes model availability before dispatch and prevents duplicat
   await page.getByRole('menuitemradio', { name: 'gateway-model', exact: true }).click();
   fixture.profiles.splice(1, 1);
   await page.route('**/api/profiles', async route => { await pending; await route.fallback(); });
-  await page.getByRole('textbox', { name: '消息输入' }).fill('已删除模型后继续');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('已删除模型后继续');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '发送消息' })).toBeDisabled();
   expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
@@ -881,9 +1318,9 @@ test('switching a model during a run preserves that run, its messages and pendin
 test('deleting a previously chosen model restores the default without losing messages or drafts', async ({ page }) => {
   const fixture = await workspace(page);
   await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toBeEnabled();
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toBeEnabled();
   const messages = await page.locator('.message').count();
-  await page.getByRole('textbox', { name: '消息输入' }).fill('继续之前的问题');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('继续之前的问题');
   await page.getByRole('button', { name: '模型与推理强度' }).click();
   await page.getByRole('menuitemradio', { name: 'gateway-model', exact: true }).click();
   await page.getByRole('button', { name: '工作台设置' }).click();
@@ -894,7 +1331,7 @@ test('deleting a previously chosen model restores the default without losing mes
   await page.getByRole('button', { name: '关闭设置' }).click();
   await expect(page.getByRole('button', { name: '模型与推理强度' })).toHaveText('默认模型');
   await expect(page.getByRole('alert')).toHaveCount(0);
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('继续之前的问题');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('继续之前的问题');
   await expect(page.locator('.message')).toHaveCount(messages);
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
@@ -922,7 +1359,7 @@ test('deleting the final model leaves history available and asks for configurati
   fixture.profiles.splice(1, 1);
   await page.reload();
   await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toBeEnabled();
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toBeEnabled();
   const messages = await page.locator('.message').count();
   await page.getByRole('button', { name: '工作台设置' }).click();
   await page.getByRole('button', { name: '删除模型 默认模型', exact: true }).click();
@@ -972,7 +1409,7 @@ test('custom project names stay in sync with history, settings and drafts after 
   await page.getByRole('menuitem', { name: '置顶项目' }).click();
   await page.getByRole('button', { name: '项目操作：arvinui' }).click();
   await page.getByRole('menuitem', { name: '新建对话' }).click();
-  const composer = page.getByRole('textbox', { name: '消息输入' });
+  const composer = page.getByRole('combobox', { name: '消息输入' });
   await composer.fill('项目改名不应丢失草稿');
   await page.getByRole('button', { name: '项目操作：arvinui' }).click();
   await page.getByRole('menuitem', { name: '重命名项目' }).click();
@@ -1138,7 +1575,7 @@ test('long project lists collapse while pinned and selected older sessions remai
 
 test('removing a project hides its sessions, survives refresh, and reimport restores pins and drafts', async ({ page }, testInfo) => {
   const fixture = await workspace(page);
-  await page.getByRole('textbox', { name: '消息输入' }).fill('移除不应该销毁草稿');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('移除不应该销毁草稿');
   await page.getByRole('button', { name: '会话操作：新会话', exact: true }).click();
   await page.getByRole('menuitem', { name: '置顶会话' }).click();
   await page.getByRole('button', { name: '项目操作：arvinui' }).click();
@@ -1162,7 +1599,7 @@ test('removing a project hides its sessions, survives refresh, and reimport rest
   await page.getByRole('button', { name: '导入项目', exact: true }).click();
   await page.getByRole('textbox', { name: '项目绝对路径' }).fill('/workspace/arvinui');
   await page.getByRole('dialog').getByRole('button', { name: '导入项目', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '消息输入' })).toHaveValue('移除不应该销毁草稿');
+  await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('移除不应该销毁草稿');
   await expect(page.getByLabel('已置顶会话')).toHaveCount(1);
   expect(fixture.errors).toEqual([]);
 });
@@ -1177,7 +1614,7 @@ test('running projects cannot be removed and project menus create in the correct
   await page.getByRole('menuitem', { name: '新建对话' }).click();
   expect(fixture.createdProjects).toEqual([]);
   await expect(page.locator('.topbar-title')).toContainText('design-system');
-  await page.getByRole('textbox', { name: '消息输入' }).fill('菜单中新任务');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('菜单中新任务');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect.poll(() => fixture.createdProjects).toEqual(['beta']);
   expect(fixture.errors).toEqual([]);
@@ -1268,6 +1705,32 @@ test('loading earlier turns preserves the scroll anchor and adds navigation mark
   expect(fixture.errors).toEqual([]);
 });
 
+test('a missing session disappears on refresh and a long conversation has a recoverable message window', async ({ page }) => {
+  const fixture = await workspace(page);
+  const messages: DisplayMessage[] = Array.from({ length: 600 }, (_, index) => ({ id: `long-${index}`, sessionId: 'review', role: 'user', createdAt: '', blocks: [{ id: `long-text-${index}`, kind: 'text', text: `历史问题 ${index}` }] }));
+  await page.route('**/api/sessions/review/messages*', async route => {
+    const before = new URL(route.request().url()).searchParams.get('before');
+    const end = before ? messages.findIndex(message => message.id === before) : messages.length;
+    const start = Math.max(0, end - 100);
+    await route.fulfill({ json: { messages: messages.slice(start, end), hasMore: start > 0, offset: messages.length - start, total: messages.length, run: null } });
+  });
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  await expect(page.locator('.message')).toHaveCount(100);
+  for (const count of [200, 300, 300]) {
+    await page.getByRole('button', { name: '加载更早消息', exact: true }).click();
+    await expect(page.locator('.message')).toHaveCount(count);
+  }
+  await expect(page.locator('[data-message-id="long-200"]')).toBeVisible();
+  await page.getByRole('button', { name: '回到最新', exact: true }).click();
+  await expect(page.locator('.message')).toHaveCount(100);
+  await expect(page.locator('[data-message-id="long-599"]')).toBeVisible();
+  fixture.sessions.splice(fixture.sessions.findIndex(session => session.id === 'review'), 1);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true })).toHaveCount(0);
+  await expect(page.locator('.message')).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
 test('theme follows system changes by default and manual preference persists', async ({ page }, testInfo) => {
   await page.emulateMedia({ colorScheme: 'light' });
   const fixture = await workspace(page);
@@ -1296,7 +1759,7 @@ test('theme follows system changes by default and manual preference persists', a
 test('correlated task startup acknowledges a send even when the acknowledgement frame is missing', async ({ page }) => {
   const fixture = await workspace(page, { omitAck: true });
   await page.clock.install();
-  const input = page.getByRole('textbox', { name: '消息输入' });
+  const input = page.getByRole('combobox', { name: '消息输入' });
   await input.fill('已经运行就不应该报确认超时');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
@@ -1311,7 +1774,7 @@ test('correlated task startup acknowledges a send even when the acknowledgement 
 test('slow confirmation reconciles the exact request over HTTP without resending', async ({ page }) => {
   const fixture = await workspace(page, { omitAck: true, omitEvents: true });
   await page.clock.install();
-  const input = page.getByRole('textbox', { name: '消息输入' });
+  const input = page.getByRole('combobox', { name: '消息输入' });
   await input.fill('核对任务是否已经启动');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect.poll(() => fixture.runs.get('new')?.isRunning).toBe(true);
@@ -1327,7 +1790,7 @@ test('slow confirmation reconciles the exact request over HTTP without resending
 test('uncertain sends preserve drafts, ignore unrelated runs and reconcile late receipts', async ({ page }, testInfo) => {
   const fixture = await workspace(page, { unknownSend: true });
   await page.clock.install();
-  const input = page.getByRole('textbox', { name: '消息输入' });
+  const input = page.getByRole('combobox', { name: '消息输入' });
   await input.fill('不能丢失这一条草稿');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect.poll(() => fixture.commands.filter(command => command.type === 'chat.send').length).toBe(1);
@@ -1354,7 +1817,7 @@ test('uncertain sends preserve drafts, ignore unrelated runs and reconcile late 
 test('HTTP reconciliation also confirms a request that has already finished', async ({ page }) => {
   const fixture = await workspace(page, { omitAck: true, omitEvents: true });
   await page.clock.install();
-  const input = page.getByRole('textbox', { name: '消息输入' });
+  const input = page.getByRole('combobox', { name: '消息输入' });
   await input.fill('很快完成的任务也要正确确认');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect.poll(() => fixture.runs.has('new')).toBe(true);

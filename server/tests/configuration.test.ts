@@ -21,6 +21,51 @@ function setup() {
 }
 
 describe('named environment profiles', () => {
+  it('remembers a named profile without changing ordering, follows edits, and falls back only when it disappears', () => {
+    const { configuration, store, session } = setup();
+    configuration.saveProfile(profileInput('第二个模型'));
+    const remembered = store.updateSession(session.id, { lastProfile: '第二个模型' });
+    expect(remembered.updatedAt).toBe(session.updatedAt);
+    expect(configuration.resolve(remembered).profile).toBe('第二个模型');
+    configuration.saveProfile({ previousName: '第二个模型', name: '第二个模型', env: { ANTHROPIC_AUTH_TOKEN: 'updated-token' } });
+    expect(configuration.resolve(remembered).env.ANTHROPIC_AUTH_TOKEN).toBe('updated-token');
+    configuration.saveProfile({ previousName: '第二个模型', name: '新名字', env: {} });
+    store.renameProfile('第二个模型', '新名字');
+    expect(configuration.resolve(store.getSession(session.id)!).profile).toBe('新名字');
+    configuration.deleteProfile('新名字');
+    expect(configuration.resolve(store.getSession(session.id)!).profile).toBe('日常模型');
+    expect(store.getSession(session.id)?.updatedAt).toBe(session.updatedAt);
+  });
+
+  it('keeps Gemini memory across defaults and skips incompatible defaults without guessing another profile', () => {
+    const { configuration, store, session, key } = setup();
+    configuration.saveProfile({ name: 'Gemini', engine: 'antigravity', env: { AGY_LLM_GATEWAY_URL: 'https://gemini.example', AGY_LLM_GATEWAY_API_KEY: 'key', AGY_LLM_GATEWAY_MODELS: 'gemini-model' } });
+    configuration.saveDefaults(key, { profile: '日常模型', effort: 'high', permissionMode: 'plan' });
+    store.bindEngine(session.id, 'antigravity', 'native-session');
+    store.updateSession(session.id, { lastProfile: 'Gemini' });
+    expect(configuration.resolve(store.getSession(session.id)!)).toMatchObject({ profile: 'Gemini', engine: 'antigravity', effort: 'default', permissionMode: 'plan' });
+    expect(() => configuration.resolve(store.getSession(session.id)!, { profile: '日常模型' })).toThrow('新建会话');
+    configuration.saveDefaults('global', { profile: 'Gemini', effort: 'default', permissionMode: 'default' });
+    store.updateSession(session.id, { lastProfile: 'deleted' });
+    expect(configuration.resolve(store.getSession(session.id)!).profile).toBe('Gemini');
+    configuration.saveDefaults('global', { profile: '日常模型', effort: 'default', permissionMode: 'default' });
+    expect(() => configuration.resolve(store.getSession(session.id)!)).toThrow('同引擎');
+    expect(configuration.summary(store.getSession(session.id)!).profile).toBe('');
+  });
+
+  it('persists only model names across restarts, including daily conversation choices', () => {
+    const { file, configuration } = setup();
+    const stateFile = path.join(path.dirname(file), 'state.json');
+    const store = new AppStore(stateFile);
+    const daily = store.createSession(null);
+    store.updateSession(daily.id, { lastProfile: '日常模型' });
+    const reopened = new AppStore(stateFile);
+    expect(configuration.resolve(reopened.getSession(daily.id)!)).toMatchObject({ profile: '日常模型', permissionMode: 'default' });
+    const raw = fs.readFileSync(stateFile, 'utf8');
+    expect(raw).toContain('lastProfile');
+    for (const field of ['ANTHROPIC_', 'permissionMode', 'effort', 'private-test-token']) expect(raw).not.toContain(field);
+  });
+
   it('resolves temporary project permissions without writing configuration or session metadata', () => {
     const { configuration, file, store, session } = setup();
     const before = fs.readFileSync(file);

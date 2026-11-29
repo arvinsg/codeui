@@ -9,6 +9,20 @@ beforeEach(async () => { directory = await mkdtemp(path.join(tmpdir(), 'arvin-tr
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
 
 describe('Claude transcript parsing', () => {
+  it('restores native command output and compact feedback through paginated history', async () => {
+    const file = path.join(directory, 'commands.jsonl');
+    await writeFile(file, [
+      { type: 'user', uuid: 'request', message: { role: 'user', content: '<command-message>Review</command-message>\n<command-name>/review</command-name>\n<command-args>src</command-args>' } },
+      { type: 'user', uuid: 'output', message: { role: 'user', content: '<local-command-stdout>检查完成</local-command-stdout>' } },
+      { type: 'system', subtype: 'compact_boundary', uuid: 'compact', compactMetadata: { trigger: 'manual' } },
+    ].map(row => JSON.stringify(row)).join('\n'));
+    const result = await readSessionMessagesPage(file, 'session', 2);
+    expect(result.total).toBe(3);
+    expect(result.messages.map(message => message.role)).toEqual(['assistant', 'assistant']);
+    expect(result.messages[0].blocks[0]).toMatchObject({ text: '检查完成' });
+    expect(result.messages[1].blocks[0]).toMatchObject({ text: '上下文已压缩，可以继续当前会话。' });
+    expect((await readSessionMessagesPage(file, 'session', 10)).messages[0].blocks[0]).toMatchObject({ text: '/review src' });
+  });
   it('uses transcript UUIDs and message IDs while attaching tool results', async () => {
     const file = path.join(directory, 'session-1.jsonl');
     const rows = [

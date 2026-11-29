@@ -14,6 +14,8 @@ export const config = {
   port: Number(process.env.ARVINUI_PORT || 4310),
   webPort: Number(process.env.ARVINUI_WEB_PORT || 5173),
   cliPath: process.env.CLAUDE_CLI_PATH || 'claude',
+  agyPath: process.env.AGY_CLI_PATH || 'agy',
+  agentDirectory: path.join(dataDirectory, 'agents'),
   claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude'),
   dataDirectory,
   statePath: path.join(dataDirectory, 'state.json'),

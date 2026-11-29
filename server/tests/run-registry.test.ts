@@ -2,6 +2,36 @@ import { describe, expect, it } from 'vitest';
 import { RunRegistry } from '../run-registry.js';
 
 describe('RunRegistry', () => {
+  it('exposes explicit stops in the event and short-lived snapshot without marking tools successful', () => {
+    const registry = new RunRegistry();
+    const run = registry.start('stopped');
+    registry.emit(run, 'message.start', { message: { id: 'message', sessionId: 'stopped', role: 'assistant', createdAt: '', blocks: [{ id: 'tool', toolUseId: 'tool', kind: 'tool', name: 'Bash', input: {}, status: 'running' }] } });
+    run.aborted = true;
+    registry.finish(run, true);
+    expect(run.events.at(-1)).toMatchObject({ type: 'run.finished', payload: { stopped: true } });
+    expect(registry.snapshot('stopped')).toMatchObject({ stopped: true, isRunning: false });
+    expect(run.messages[0].blocks[0]).toMatchObject({ status: 'stopped' });
+  });
+  it('limits concurrent tasks and releases capacity after completion', () => {
+    const registry = new RunRegistry(2);
+    const first = registry.start('first');
+    registry.start('second');
+    expect(() => registry.start('third')).toThrow('最多同时运行 2');
+    registry.finish(first, true);
+    expect(registry.start('third').isRunning).toBe(true);
+  });
+
+  it('caps completed snapshots and byte-sized replay buffers', () => {
+    const registry = new RunRegistry();
+    for (let index = 0; index < 30; index++) registry.finish(registry.start(`done-${index}`), true);
+    expect(registry.snapshot('done-0')).toBeNull();
+    expect(registry.snapshot('done-29')).not.toBeNull();
+    const run = registry.start('large');
+    registry.emit(run, 'block.delta', { messageId: 'message', blockId: 'block', delta: 'a'.repeat(9 * 1024 * 1024) });
+    expect(run.events).toHaveLength(0);
+    expect(registry.replay('large', 0).needsReset).toBe(true);
+  });
+
   it('sequences and replays events without allowing concurrent runs', () => {
     const registry = new RunRegistry();
     const run = registry.start('session-1');

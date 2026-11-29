@@ -8,7 +8,8 @@ playwright-report/
 test-results/
 coverage/
 .dev-data/
-docs/
+docs/*
+!docs/antigravity.md
 
 # Ignore local hidden files and directories, except public templates.
 .*

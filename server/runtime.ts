@@ -1,15 +1,21 @@
 import { query, type Options as SDKOptions, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import fs from 'node:fs';
+import path from 'node:path';
 import { config } from './config.js';
 import { RunRegistry, type ChatRun, type PermissionDecision } from './run-registry.js';
 import { StreamProjector } from './stream-projector.js';
 import { AppStore } from './store.js';
 import type { SessionRecord } from './store.js';
-import { ENV_KEYS, type ConfigurationStore } from './configuration.js';
+import { ENV_KEYS, type ConfigurationStore, type PreparedProfile } from './configuration.js';
+import { checkAdminGateway, runAntigravity } from './antigravity.js';
+import { agentDirectory, AgentHistory } from './agent-history.js';
 import { findSessionTranscript } from './transcript.js';
 import type { AgentSettings, ChatSendInput } from '../shared/types.js';
+import { slashCommandName } from '../shared/prompt-input.js';
+import { validatePromptReferences } from './project-files.js';
+import { assertCommandAvailable, commandCatalog, commandCatalogKey } from './command-catalog.js';
 
-export class ClaudeRuntime {
+export class AgentRuntime {
   private readonly activeTasks = new Map<string, Promise<void>>();
 
   constructor(
@@ -24,10 +30,22 @@ export class ClaudeRuntime {
     if (text.length > 100_000) throw new Error('单条消息不能超过 100,000 个字符');
     const session = this.store.getSession(input.sessionId);
     if (!session) throw new Error('Session not found');
+    validatePromptReferences(session.projectPath, text, session.scope === 'daily');
+    if (session.scope === 'daily' && slashCommandName(text)) throw new Error('日常会话未开放工具和技能，请切换到项目会话');
+    const source = session.engine === 'antigravity' && session.cliSessionId ? path.join(agentDirectory(session.id), 'native') : session.jsonlPath;
+    if (source) {
+      try { fs.statSync(source); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('无法访问原生会话记录，请检查目录权限；未新建会话');
+        throw new Error(session.engine === 'antigravity' ? '原生上下文已缺失，已有聊天记录仍可查看，但无法续聊；请新建会话' : '会话正文已被清理，对应状态将在同步时移除；请新建会话');
+      }
+    }
     const { env: environment, ...settings } = this.configuration.resolve(session, input);
+    if (settings.engine === 'antigravity') checkAdminGateway({ ...settings, env: environment });
     const run = this.runs.start(session.id, input.requestId);
     try {
-      this.store.updateSession(session.id, { title: session.title === '新会话' ? (input.title || text).replace(/\s+/g, ' ').slice(0, 72) : undefined });
+      this.store.bindEngine(session.id, settings.engine);
+      this.store.updateSession(session.id, { title: session.title === '新会话' ? (input.title || text).replace(/\s+/g, ' ').slice(0, 72) : undefined, lastProfile: settings.profile });
     } catch (error) {
       this.runs.finish(run, false, '无法保存会话信息');
       throw error;
@@ -66,10 +84,21 @@ export class ClaudeRuntime {
     await Promise.allSettled([...this.activeTasks.keys()].map(sessionId => this.abort(sessionId)));
   }
 
-  private async runQuery(run: ChatRun, input: ChatSendInput & AgentSettings, text: string, session: SessionRecord, environment: NodeJS.ProcessEnv): Promise<void> {
+  private async runQuery(run: ChatRun, input: ChatSendInput & AgentSettings & Omit<PreparedProfile, 'env'>, text: string, session: SessionRecord, environment: NodeJS.ProcessEnv): Promise<void> {
     let resultError = '';
+    const idleTimer = setInterval(() => {
+      if (run.pending.size || Date.now() - run.lastActivity < 15 * 60_000) return;
+      resultError = '任务连续 15 分钟没有响应，已停止本轮；可以检查连接后继续会话';
+      run.abortController.abort();
+      run.query?.close?.();
+    }, 30_000);
+    idleTimer.unref();
     try {
       if (run.aborted) return;
+      if (input.engine === 'antigravity') {
+        await runAntigravity(run, text, session, { ...input, env: environment }, this.store, this.runs);
+        return;
+      }
       const daily = session.scope === 'daily';
       if (daily) fs.mkdirSync(session.projectPath, { recursive: true, mode: 0o700 });
       const options: SDKOptions = {
@@ -101,7 +130,14 @@ export class ClaudeRuntime {
         return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision.allow ? 'allow' : 'deny', permissionDecisionReason: decision.allow ? undefined : '用户取消回答', updatedInput: decision.allow ? decision.updatedInput ?? hook.tool_input as Record<string, unknown> : undefined } };
       }] }] };
 
+      const commandName = slashCommandName(text);
+      const catalogKey = commandCatalogKey(session.projectId!, input.profile, input.engine, environment);
+      let releasePrompt = () => {};
+      const promptReady = new Promise<void>(resolve => { releasePrompt = resolve; });
+      let commandAllowed = !commandName;
       const prompt = (async function* (): AsyncGenerator<SDKUserMessage> {
+        await promptReady;
+        if (!commandAllowed) throw new Error('引擎命令尚未通过验证，未发送');
         yield {
           type: 'user',
           uuid: run.runId as SDKUserMessage['uuid'],
@@ -113,11 +149,16 @@ export class ClaudeRuntime {
 
       const instance = query({ prompt, options });
       run.query = instance;
+      try {
+        const commands = !daily && instance.supportedCommands ? commandCatalog.update(catalogKey, await instance.supportedCommands()) : [];
+        if (commandName) { assertCommandAvailable(commandName, commands); commandAllowed = true; }
+      } finally { releasePrompt(); }
       const projector = new StreamProjector(this.runs, run);
       let boundSignature = '';
       for await (const message of instance) {
         if (run.aborted) break;
         const raw = message as SDKMessage & { session_id?: string; model?: string };
+        if (!daily && raw.type === 'system' && raw.subtype === 'commands_changed') commandCatalog.update(catalogKey, raw.commands);
         const signature = raw.session_id ? `${raw.session_id}:${raw.model || ''}` : '';
         if (raw.session_id && signature !== boundSignature) {
           boundSignature = signature;
@@ -126,19 +167,27 @@ export class ClaudeRuntime {
         if (raw.type === 'result' && raw.is_error) {
           resultError = 'errors' in raw && Array.isArray(raw.errors) ? raw.errors.join('\n') : `Claude 执行失败：${raw.subtype}`;
         }
+        if (commandName && raw.type === 'result' && !raw.is_error && 'result' in raw && raw.result && !run.messages.some(message => message.role === 'assistant' && message.blocks.some(block => block.kind === 'text' && block.text))) {
+          projector.project({ type: 'system', subtype: 'local_command_output', uuid: `${run.runId}:command-result`, session_id: session.id, content: raw.result } as SDKMessage);
+        }
         projector.project(message);
       }
     } catch (error) {
-      resultError = error instanceof Error ? error.message : String(error);
-      if (!run.aborted) console.error('[claude runtime]', resultError);
+      resultError ||= error instanceof Error ? error.message : String(error);
+      if (!run.aborted) console.error(`[${input.engine} runtime]`, resultError);
     } finally {
+      clearInterval(idleTimer);
       try {
         run.query?.close?.();
-        await this.persistTranscriptLocation(input.sessionId);
+        if (input.engine === 'claude') await this.persistTranscriptLocation(input.sessionId);
       } catch (error) {
         resultError ||= error instanceof Error ? error.message : String(error);
       }
       run.query = null;
+      if (input.engine === 'antigravity') {
+        try { new AgentHistory(session.id).append(run.messages.filter(message => message.role !== 'user' || !run.userMessagePersisted).map(message => ({ ...message, blocks: message.blocks.map(block => block.kind === 'tool' && block.status === 'running' ? { ...block, status: run.aborted ? 'stopped' : resultError ? 'error' : 'complete' } : block) }))); }
+        catch { resultError = '无法保存 Agent 聊天记录，请检查数据目录权限和磁盘空间'; }
+      }
       this.runs.finish(run, run.aborted || !resultError, run.aborted ? undefined : resultError || undefined);
     }
   }

@@ -22,19 +22,28 @@ export type ChatRun = {
   events: RunEvent[];
   messages: DisplayMessage[];
   error?: string;
+  success?: boolean;
   pending: Map<string, PendingPermission>;
   query: { interrupt(): Promise<void>; close?(): void } | null;
   abortController: AbortController;
   aborted: boolean;
+  lastActivity: number;
+  userMessagePersisted?: boolean;
 };
 
 const COMPLETED_RETENTION_MS = 5 * 60 * 1000;
 const MAX_EVENTS = 5000;
+const MAX_EVENT_BYTES = 8 * 1024 * 1024;
 
 export class RunRegistry {
   private readonly runs = new Map<string, ChatRun>();
   private readonly listeners = new Set<(event: RunEvent) => void>();
   private readonly reservedSessionIds = new Set<string>();
+  private readonly expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly eventSizes = new WeakMap<ChatRun, { bytes: number; sizes: number[] }>();
+  private readonly completedBytes = new Map<string, number>();
+
+  constructor(private readonly maxConcurrent = 4) {}
 
   isBusy(sessionId: string): boolean {
     return Boolean(this.runs.get(sessionId)?.isRunning) || this.reservedSessionIds.has(sessionId);
@@ -55,6 +64,8 @@ export class RunRegistry {
     if (this.reservedSessionIds.has(sessionId)) throw new Error('当前会话正在 Fork 或删除，请稍后重试');
     const current = this.runs.get(sessionId);
     if (current?.isRunning) throw new Error('当前会话已有任务在运行');
+    if (this.listRunning().length >= this.maxConcurrent) throw new Error(`最多同时运行 ${this.maxConcurrent} 个任务，请等待其他任务结束`);
+    this.forget(sessionId);
     const run: ChatRun = {
       sessionId,
       runId: randomUUID(),
@@ -67,6 +78,7 @@ export class RunRegistry {
       query: null,
       abortController: new AbortController(),
       aborted: false,
+      lastActivity: Date.now(),
     };
     this.runs.set(sessionId, run);
     return run;
@@ -76,9 +88,17 @@ export class RunRegistry {
     return this.runs.get(sessionId);
   }
 
+  forget(sessionId: string): void {
+    if (this.runs.get(sessionId)?.isRunning) return;
+    clearTimeout(this.expiryTimers.get(sessionId));
+    this.expiryTimers.delete(sessionId);
+    this.completedBytes.delete(sessionId);
+    this.runs.delete(sessionId);
+  }
+
   snapshot(sessionId: string): RunSnapshot | null {
     const run = this.runs.get(sessionId);
-    return run ? { runId: run.runId, requestId: run.requestId, isRunning: run.isRunning, lastSeq: run.seq, messages: run.messages, permissions: [...run.pending.values()].map(item => item.request), error: run.error } : null;
+    return run ? { runId: run.runId, requestId: run.requestId, isRunning: run.isRunning, lastSeq: run.seq, messages: run.messages, permissions: [...run.pending.values()].map(item => item.request), error: run.error, ...(!run.isRunning ? { success: run.success, ...(run.aborted ? { stopped: true } : {}) } : {}) } : null;
   }
 
   listRunning(): Array<RunSnapshot & { sessionId: string }> {
@@ -89,10 +109,16 @@ export class RunRegistry {
 
   emit<T extends RunEventType>(run: ChatRun, type: T, payload: RunEventPayload[T]): RunEvent<T> {
     run.seq += 1;
+    run.lastActivity = Date.now();
     const event = { sessionId: run.sessionId, runId: run.runId, seq: run.seq, type, payload } as RunEvent<T>;
     run.messages = applyMessageEvent(run.messages, event);
     run.events.push(event);
-    if (run.events.length > MAX_EVENTS) run.events.splice(0, run.events.length - MAX_EVENTS);
+    const sizes = this.eventSizes.get(run) || { bytes: 0, sizes: [] };
+    const size = Buffer.byteLength(JSON.stringify(event));
+    sizes.bytes += size;
+    sizes.sizes.push(size);
+    while (run.events.length > MAX_EVENTS || sizes.bytes > MAX_EVENT_BYTES) { run.events.shift(); sizes.bytes -= sizes.sizes.shift()!; }
+    this.eventSizes.set(run, sizes);
     for (const listener of this.listeners) listener(event);
     return event;
   }
@@ -102,18 +128,26 @@ export class RunRegistry {
     this.cancelPending(run, '当前任务已结束');
     run.isRunning = false;
     run.error = error;
-    this.emit(run, 'run.finished', { success, ...(error ? { error } : {}) });
+    run.success = success;
+    this.emit(run, 'run.finished', { success, ...(error ? { error } : {}), ...(run.aborted ? { stopped: true } : {}) });
     run.query = null;
-    const timer = setTimeout(() => {
-      if (this.runs.get(run.sessionId) === run && !run.isRunning) this.runs.delete(run.sessionId);
-    }, COMPLETED_RETENTION_MS);
+    const sessionId = run.sessionId;
+    const timer = setTimeout(() => this.forget(sessionId), COMPLETED_RETENTION_MS);
+    this.expiryTimers.set(sessionId, timer);
+    this.completedBytes.set(sessionId, Buffer.byteLength(JSON.stringify(run.messages)) + (this.eventSizes.get(run)?.bytes || 0));
     timer.unref();
+    let retainedBytes = [...this.completedBytes.values()].reduce((total, bytes) => total + bytes, 0);
+    while (this.expiryTimers.size > 20 || retainedBytes > 64 * 1024 * 1024) {
+      const oldest = this.expiryTimers.keys().next().value!;
+      retainedBytes -= this.completedBytes.get(oldest) || 0;
+      this.forget(oldest);
+    }
   }
 
   replay(sessionId: string, lastSeq: number): { events: RunEvent[]; needsReset: boolean } {
     const run = this.runs.get(sessionId);
     if (!run) return { events: [], needsReset: false };
-    const firstSeq = run.events[0]?.seq ?? run.seq;
+    const firstSeq = run.events[0]?.seq ?? run.seq + 1;
     if (lastSeq < firstSeq - 1 || lastSeq > run.seq) return { events: [], needsReset: true };
     return { events: run.events.filter(event => event.seq > lastSeq), needsReset: false };
   }

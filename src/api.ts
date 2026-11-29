@@ -1,4 +1,4 @@
-import type { ProfileInput, ModelProfile, DisplayMessage, Project, ProjectPreferences, PromptHistoryItem, RunSnapshot, SessionSummary, SessionPreferences, SettingsInput, SettingsView } from '../shared/types';
+import type { AgentCheck, ProfileInput, ModelProfile, DisplayMessage, Project, ProjectPreferences, PromptHistoryItem, RunSnapshot, SessionSummary, SessionPreferences, SettingsInput, SettingsView } from '../shared/types';
 import { notifyAuthenticationRequired } from './auth-events';
 
 export type AuthStatus = { enabled: boolean; authenticated: boolean; expiresAt: number | null };
@@ -27,12 +27,15 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  projectFiles: (projectId: string, query: string, signal: AbortSignal) => request<import('../shared/types').ProjectSearch>(`/api/projects/${encodeURIComponent(projectId)}/files?q=${encodeURIComponent(query)}`, { signal }),
+  projectCommands: (projectId: string, profile: string, signal: AbortSignal) => request<import('../shared/types').CommandCatalog>(`/api/projects/${encodeURIComponent(projectId)}/commands?profile=${encodeURIComponent(profile)}`, { signal }),
   authStatus: () => request<AuthStatus>('/api/auth/status', { signal: AbortSignal.timeout(8000) }),
   login: (token: string) => request<AuthStatus>('/api/auth/login', { method: 'POST', body: JSON.stringify({ token }), signal: AbortSignal.timeout(15000) }),
   logout: () => request<{ ok: true }>('/api/auth/logout', { method: 'POST', body: '{}', signal: AbortSignal.timeout(8000) }),
-  storage: () => request<{ configurationPath: string; statePath: string; transcriptDirectory: string; dailyDirectory: string }>('/api/storage'),
+  storage: () => request<{ configurationPath: string; statePath: string; transcriptDirectory: string; agentDirectory: string; dailyDirectory: string }>('/api/storage'),
   profiles: () => request<{ profiles: ModelProfile[]; defaultProfile: string }>('/api/profiles'),
   saveProfile: (input: ProfileInput) => request<{ profile: ModelProfile }>('/api/profiles', { method: 'POST', body: JSON.stringify(input) }),
+  checkProfile: (name: string) => request<AgentCheck>(`/api/profiles/${encodeURIComponent(name)}/check`, { method: 'POST', body: '{}', signal: AbortSignal.timeout(55000) }),
   deleteProfile: (name: string, replacement?: string) => request<{ ok: true }>(`/api/profiles/${encodeURIComponent(name)}`, { method: 'DELETE', body: JSON.stringify({ replacement }) }),
   settings: (target: string) => request<{ settings: SettingsView }>(`/api/settings/${target}`),
   saveSettings: (target: string, input: SettingsInput) => request<{ settings: SettingsView }>(`/api/settings/${target}`, { method: 'PATCH', body: JSON.stringify(input) }),

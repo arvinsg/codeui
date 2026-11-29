@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { query, type SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { ClaudeRuntime } from '../runtime.js';
+import { AgentRuntime as ClaudeRuntime } from '../runtime.js';
 import { RunRegistry } from '../run-registry.js';
 import { AppStore } from '../store.js';
 import { findSessionTranscript } from '../transcript.js';
@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { ConfigurationStore } from '../configuration.js';
+import { commandCatalog, commandCatalogKey } from '../command-catalog.js';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({ query: vi.fn() }));
 vi.mock('../transcript.js', async importOriginal => ({ ...await importOriginal<typeof import('../transcript.js')>(), findSessionTranscript: vi.fn().mockResolvedValue(null) }));
@@ -27,7 +28,81 @@ function setup() {
   return { store, configuration, profile, runs, runtime: new ClaudeRuntime(store, runs, configuration), input: { sessionId: session.id, text: 'hello' } };
 }
 
+function savedTranscript() {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), 'arvin-runtime-transcript-'));
+  directories.push(directory);
+  const file = path.join(directory, 'session.jsonl');
+  fs.writeFileSync(file, '');
+  return file;
+}
+
 describe('Claude runtime lifecycle', () => {
+  it('discovers commands on a real run, refreshes the list, and renders local command output', async () => {
+    const { runtime, runs, input, store, profile, configuration } = setup();
+    const submitted: string[] = [];
+    vi.mocked(query).mockImplementation(({ prompt }) => Object.assign((async function* () {
+      if (typeof prompt !== 'string') for await (const message of prompt) submitted.push(String(message.message.content));
+      yield { type: 'system', subtype: 'local_command_output', uuid: '00000000-0000-4000-8000-000000000001', session_id: input.sessionId, content: '检查已完成' } as SDKMessage;
+      yield { type: 'system', subtype: 'commands_changed', commands: [{ name: 'explain', description: '解释', argumentHint: '' }] } as SDKMessage;
+    })(), { supportedCommands: async () => [{ name: 'review', description: '检查', argumentHint: '<file>' }] }) as ReturnType<typeof query>);
+    runtime.execute({ ...input, text: '/review src' });
+    await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
+    expect(submitted).toEqual(['/review src']);
+    expect(runs.snapshot(input.sessionId)?.messages?.at(-1)?.blocks[0]).toMatchObject({ text: '检查已完成' });
+    const key = commandCatalogKey(store.getSession(input.sessionId)!.projectId!, profile.name, 'claude', configuration.prepare(profile.name).env);
+    expect(commandCatalog.get(key).commands.map(command => command.name)).toEqual(['explain']);
+  });
+
+  it('does not send unsupported or configuration commands to the CLI', async () => {
+    const { runtime, runs, input } = setup();
+    const submitted: unknown[] = [];
+    vi.mocked(query).mockImplementation(({ prompt }) => Object.assign((async function* () {
+      if (typeof prompt !== 'string') for await (const message of prompt) submitted.push(message);
+    })(), { supportedCommands: async () => [{ name: 'login' }, { name: 'review' }] }) as ReturnType<typeof query>);
+    runtime.execute({ ...input, text: '/login' });
+    await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
+    expect(submitted).toEqual([]);
+    expect(runs.snapshot(input.sessionId)?.error).toContain('未开放 /login');
+  });
+
+  it('validates file references before creating a run', () => {
+    const { runtime, input, runs } = setup();
+    expect(() => runtime.execute({ ...input, text: '检查 @"../outside.txt"' })).toThrow();
+    expect(runs.get(input.sessionId)).toBeUndefined();
+    expect(query).not.toHaveBeenCalled();
+  });
+  it('does not start a replacement context after the native transcript disappears', () => {
+    const { store, runtime, input, runs } = setup();
+    const file = savedTranscript();
+    store.setTranscriptPath(input.sessionId, file);
+    fs.rmSync(file);
+    expect(() => runtime.execute(input)).toThrow('正文已被清理');
+    expect(query).not.toHaveBeenCalled();
+    expect(runs.snapshot(input.sessionId)).toBeNull();
+    expect(store.getSession(input.sessionId)?.jsonlPath).toBe(file);
+  });
+
+  it('stops a silent task but never times out while waiting for user approval', async () => {
+    vi.useFakeTimers();
+    try {
+      const { runtime, input, runs } = setup();
+      vi.mocked(query).mockImplementation(({ options }) => (async function* () {
+        await new Promise<void>(resolve => options!.abortController!.signal.addEventListener('abort', () => resolve(), { once: true }));
+      })() as ReturnType<typeof query>);
+      const run = runtime.execute(input);
+      await Promise.resolve();
+      const decision = runs.requestPermission(run, 'tool', 'Bash', { command: 'pwd' });
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(run.isRunning).toBe(true);
+      const request = run.pending.keys().next().value!;
+      runtime.respondPermission(input.sessionId, request, { allow: true });
+      await decision;
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+      expect(run.isRunning).toBe(false);
+      expect(run.error).toContain('15 分钟没有响应');
+    } finally { vi.useRealTimers(); }
+  });
+
   it('keeps a frozen run when its profile is removed and uses defaults for a subsequent stale selection', async () => {
     const { configuration, runtime, runs, input, store } = setup();
     configuration.saveProfile({ name: 'temporary', env: { ANTHROPIC_BASE_URL: 'https://temporary.example', ANTHROPIC_MODEL: 'temporary-model' } });
@@ -58,7 +133,7 @@ describe('Claude runtime lifecycle', () => {
     expect(first).not.toHaveProperty('model');
     expect(runs.snapshot(input.sessionId)?.isRunning).toBe(true);
     finish(); await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
-    store.setTranscriptPath(input.sessionId, '/tmp/session.jsonl');
+    store.setTranscriptPath(input.sessionId, savedTranscript());
     runtime.execute({ ...input, profile: 'second', effort: 'high' });
     await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
     const second = vi.mocked(query).mock.calls[1][0].options!;
@@ -66,10 +141,11 @@ describe('Claude runtime lifecycle', () => {
     expect(second).not.toHaveProperty('model');
     expect(second.env).not.toHaveProperty('ANTHROPIC_MODEL');
     for (const key of ['profile', 'effort', 'permissionMode', 'settingsMode']) expect(store.getSession(input.sessionId)).not.toHaveProperty(key);
-    expect(configuration.summary(store.getSession(input.sessionId)!)).toMatchObject({ profile: 'first', effort: 'default' });
+    expect(store.getSession(input.sessionId)?.lastProfile).toBe('second');
+    expect(configuration.summary(store.getSession(input.sessionId)!)).toMatchObject({ profile: 'second', effort: 'default' });
     runtime.execute(input);
     await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
-    expect(vi.mocked(query).mock.calls[2][0].options!.env?.ANTHROPIC_MODEL).toBe('actual-first');
+    expect(vi.mocked(query).mock.calls[2][0].options!.env?.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe('actual-second');
   });
 
   it('starts daily sessions with no tools, project settings, MCP, plugins or hooks', async () => {
@@ -109,7 +185,7 @@ describe('Claude runtime lifecycle', () => {
     runtime.respondPermission(input.sessionId, request.requestId, { allow: true, updatedInput: { answers: { '选择哪个方案？': '方案 B' } } });
     expect(await pending).toMatchObject({ hookSpecificOutput: { permissionDecision: 'allow', updatedInput: { answers: { '选择哪个方案？': '方案 B' } } } });
     await runtime.abort(input.sessionId);
-    store.setTranscriptPath(input.sessionId, '/tmp/session.jsonl');
+    store.setTranscriptPath(input.sessionId, savedTranscript());
     vi.mocked(query).mockImplementation(() => (async function* () {})() as ReturnType<typeof query>);
     runtime.execute(input);
     await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));

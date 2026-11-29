@@ -3,6 +3,7 @@ import { ArrowUpRight, BookOpen, Code2, FilePenLine, Folder, Lightbulb, Menu, Me
 import { BrandMark } from './components/BrandMark';
 import { api } from './api';
 import { ChatView } from './components/ChatView';
+import type { ChatScrollPositions } from './components/useChatScroll';
 import { Composer } from './components/Composer';
 import { HistoryDialog } from './components/HistoryDialog';
 import { PermissionPanel } from './components/PermissionPanel';
@@ -17,6 +18,7 @@ import { useChatController } from './useChatController';
 import { useTheme } from './useTheme';
 import { ThemeMenu } from './components/ThemeMenu';
 import { ConfigurationDialog } from './components/ConfigurationDialog';
+import { EngineSwitchDialog } from './components/EngineSwitchDialog';
 import type { AgentSettings, ModelProfile, Project, RunSelection, SessionSummary, WorkspaceScope } from '../shared/types';
 import { draftSession, draftSessionId, isLocalDraft, visibleConversation } from './conversationDraft';
 import { activeRunSelection, composerSettings, type ComposerSelection } from './runSelection';
@@ -46,8 +48,10 @@ export default function App() {
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
   const [defaultProfile, setDefaultProfile] = useState('');
   const [selection, setSelection] = useState<ComposerSelection>({ sessionId: null });
+  const [engineSwitch, setEngineSwitch] = useState<string | null>(null);
   const [draftDefaults, setDraftDefaults] = useState<Record<string, AgentSettings>>({});
   const sendingRequests = useRef(new Set<string>());
+  const chatScrollPositions = useRef<ChatScrollPositions>(new Map());
   const [preparingIds, setPreparingIds] = useState(new Set<string>());
   const [scope, setScope] = useState<WorkspaceScope>('project');
   const selections = useRef<Partial<Record<WorkspaceScope, { projectId: string | null; sessionId: string | null }>>>(stored('arvin-scope-selections', {}));
@@ -125,13 +129,24 @@ export default function App() {
     setDrafts(current => ({ ...current, [id]: current[id]?.trim() === text ? '' : current[id] }));
   }, []);
   const chat = useChatController(newConversation ? null : sessionId, onSessionUpdated, onSendAccepted);
+  useEffect(() => {
+    if (!initialized.current) return;
+    const ids = new Set(allSessions.map(session => session.id));
+    for (const id of preparingIds) ids.add(id);
+    chat.retainSessions(ids);
+    if (sessionId && !isLocalDraft(sessionId) && !ids.has(sessionId)) setSessionId(null);
+  }, [allSessions, sessionId, preparingIds, chat.retainSessions]);
   const runningSessionIds = useMemo(() => new Set(Object.entries(chat.state).filter(([, view]) => view.running).map(([id]) => id)), [chat.state]);
   const visibleSessions = allSessions.filter(session => visibleConversation(session, drafts[session.id], Boolean(chat.state[session.id]?.running || chat.state[session.id]?.messages.length || chat.state[session.id]?.runError || chat.sendingIds.has(session.id) || preparingIds.has(session.id)))).map(session => ({ ...session, projectName: projects.find(project => project.id === session.projectId)?.name || session.projectName }));
 
   const updateSession = (id: string, input: Parameters<typeof api.updateSession>[1]) => {
     const previous = preferenceSaves.current.get(id) || Promise.resolve();
     const save = previous.catch(() => undefined).then(() => api.updateSession(id, input)).then(result => {
-      setAllSessions(current => current.map(session => session.id === id ? { ...session, configurationError: undefined, ...result.session } : session).sort(compareSessions));
+      setAllSessions(current => current.map(session => {
+        if (session.id !== id) return session;
+        const configurationError = session.configurationError?.startsWith('此会话的执行引擎与所选模型不匹配') ? undefined : session.configurationError;
+        return { ...session, configurationError, ...result.session };
+      }).sort(compareSessions));
       return result;
     });
     preferenceSaves.current.set(id, save);
@@ -162,6 +177,27 @@ export default function App() {
     setSidebarOpen(false);
     setAppError('');
     requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.composer-card textarea')?.focus());
+  };
+
+  const chooseProfile = (name: string) => {
+    const profile = profiles.find(entry => entry.name === name);
+    const bound = selectedSession?.engine ?? (selectedSession?.hasTranscript ? 'claude' : undefined);
+    if (bound && bound !== (profile?.engine || 'claude')) { setEngineSwitch(name); return; }
+    chooseForRun({ profile: name, ...(profile?.engine === 'antigravity' ? { effort: 'default' } : {}) });
+    if (selectedSession && !newConversation) {
+      const id = selectedSession.id;
+      void updateSession(id, { lastProfile: name }).then(() => {
+        setSelection(current => current.sessionId === id && current.profile === name ? { ...current, profile: undefined } : current);
+      }).catch(cause => setAppError(`模型选择未保存：${cause instanceof Error ? cause.message : String(cause)}`));
+    }
+  };
+  const switchEngine = () => {
+    if (!engineSwitch || !selectedSession) return;
+    const target = draftSessionId(selectedSession.projectId);
+    setDrafts(current => ({ ...current, [target]: current[target]?.trim() ? current[target] : current[selectedSession.id] || '' }));
+    createSession(selectedProject);
+    setSelection({ sessionId: target, profile: engineSwitch, effort: 'default' });
+    setEngineSwitch(null);
   };
 
   const openHistorySession = (session: SessionSummary) => {
@@ -198,8 +234,9 @@ export default function App() {
     const reload = () => { if (document.visibilityState === 'visible') void reloadConfiguration(newConversation ? projectId || 'daily' : undefined).catch(cause => setAppError(cause instanceof Error ? cause.message : String(cause))); };
     window.addEventListener('focus', reload);
     document.addEventListener('visibilitychange', reload);
+    const timer = window.setInterval(reload, 60_000);
     if (sessionId || configurationTarget) reload();
-    return () => { window.removeEventListener('focus', reload); document.removeEventListener('visibilitychange', reload); };
+    return () => { window.clearInterval(timer); window.removeEventListener('focus', reload); document.removeEventListener('visibilitychange', reload); };
   }, [sessionId, projectId, newConversation, configurationTarget, reloadConfiguration]);
 
   const importProject = async (path: string) => {
@@ -343,13 +380,17 @@ export default function App() {
   };
 
   const displayedSettings = selectedSession ? composerSettings(selectedSession, selection, profiles) : null;
+  const displayedEngine = selectedSession?.engine || profiles.find(profile => profile.name === displayedSettings?.profile)?.engine || 'claude';
+  const overrideProfile = selectedSession && selection.sessionId === selectedSession.id ? profiles.find(profile => profile.name === selection.profile) : undefined;
+  const compatibleOverride = selectedSession && selectedSession.configurationError?.startsWith('此会话的执行引擎与所选模型不匹配') && overrideProfile && (overrideProfile.engine || 'claude') === selectedSession.engine;
   const renderComposer = (hero = false) => selectedSession ? (
-    <>{selectedSession.configurationError && <div className="configuration-warning" role="alert">{selectedSession.configurationError}。<button type="button" className="settings-back" onClick={() => setConfigurationTarget('global')}>打开模型配置</button></div>}
+    <>{selectedSession.configurationError && !compatibleOverride && <div className="configuration-warning" role="alert">{selectedSession.configurationError}。<button type="button" className="settings-back" onClick={() => setConfigurationTarget('global')}>打开模型配置</button></div>}
     <Composer
       key={selectedSession.id}
+      projectId={selectedSession.projectId}
       value={drafts[selectedSession.id] || ''} onChange={value => setDrafts(current => ({ ...current, [selectedSession.id]: value }))}
       profiles={profiles} profile={displayedSettings!.profile} effort={displayedSettings!.effort} daily={scope === 'daily'}
-      onProfileChange={profile => chooseForRun({ profile: profile === selectedSession.profile ? undefined : profile })} onEffortChange={effort => chooseForRun({ effort: effort === selectedSession.effort ? undefined : effort })}
+      onProfileChange={chooseProfile} onEffortChange={effort => chooseForRun({ effort: effort === selectedSession.effort ? undefined : effort })}
       permissionMode={selection.sessionId === selectedSession.id ? selection.permissionMode : undefined} defaultPermissionMode={selectedSession.permissionMode}
       onPermissionChange={permissionMode => chooseForRun({ permissionMode, confirmFullAccess: permissionMode === 'bypassPermissions' ? true : undefined })}
       onSend={() => void send()} onAbort={() => chat.abort(selectedSession.id)} running={chat.view.running} connected={chat.connected}
@@ -377,15 +418,15 @@ export default function App() {
         <header className="topbar">
           <button type="button" className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="打开侧栏"><Menu size={19} /></button>
           <button type="button" className="icon-button desktop-sidebar-toggle" onClick={() => setSidebarCollapsed(value => !value)} aria-label={sidebarCollapsed ? '展开侧栏' : '收起侧栏'}>{sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button>
-          <div className="topbar-title"><strong>{selectedSession?.title || selectedProject?.name || (scope === 'daily' ? '日常会话' : 'Arvin UI')}</strong><span title={selectedProject?.path}>{scope === 'daily' ? <MessageSquare size={12} /> : <Folder size={12} />}{scope === 'daily' ? '日常 · 无工具' : selectedProject?.name || '本地工作空间'}<span className="breadcrumb-divider">/</span>Claude Code</span></div>
+          <div className="topbar-title"><strong>{selectedSession?.title || selectedProject?.name || (scope === 'daily' ? '日常会话' : 'Arvin UI')}</strong><span title={selectedProject?.path}>{scope === 'daily' ? <MessageSquare size={12} /> : <Folder size={12} />}{scope === 'daily' ? '日常 · 无工具' : selectedProject?.name || '本地工作空间'}<span className="breadcrumb-divider">/</span>{displayedEngine === 'antigravity' ? 'Antigravity' : 'Claude Code'}</span></div>
           <div className="topbar-actions">{chat.view.running && <span className="running-badge"><span />运行中</span>}<ThemeMenu preference={theme.preference} onChange={theme.setPreference} /></div>
         </header>
         {!chat.connected && <div className="connection-banner" role="status"><WifiOff size={14} />正在连接本地服务 · 草稿会保留，任务不会自动重发</div>}
         {(appError || chat.error) && <div className="error-banner" role="alert">{appError || chat.error}<button type="button" onClick={() => { setAppError(''); chat.clearError(); }} aria-label="关闭错误">×</button></div>}
         {chat.sendNotice && <div className="send-status-banner" role="status"><span>{chat.sendNotice.message}</span><button type="button" disabled={chat.checkingSend || !chat.connected} onClick={chat.checkSendStatus}>{chat.checkingSend ? '正在核对…' : '检查发送状态'}</button></div>}
         {selectedSession ? (
-          blankSession ? <div className="new-chat-layout"><div className="new-chat-inner"><div className="new-chat-heading"><span className="workspace-eyebrow">{scope === 'daily' ? <MessageSquare size={14} /> : <Terminal size={14} />}{scope === 'daily' ? '一个轻松交流的空间' : '你的本地编码工作台'}</span><h1>{scope === 'daily' ? '今天，想聊点什么？' : '今天，想构建什么？'}</h1><p>{scope === 'daily' ? '不必关联项目，随时提问、讨论或整理想法。' : '从一个想法开始，让 Claude Code 帮你完成。'}</p></div><div className="workspace-chip" title={selectedProject?.path}>{scope === 'daily' ? <MessageSquare size={14} /> : <Folder size={14} />}{selectedProject?.name || '日常会话'}<span>{scope === 'daily' ? '无文件、终端和联网工具' : '本地项目'}</span></div>{renderComposer(true)}<div className="starter-grid">{(scope === 'daily' ? DAILY_STARTERS : STARTERS).map(starter => <button key={starter.title} type="button" className="starter-card" onClick={() => { setDrafts(current => ({ ...current, [selectedSession.id]: starter.prompt })); document.querySelector<HTMLTextAreaElement>('.composer-card textarea')?.focus(); }}><starter.icon size={18} /><strong>{starter.title}</strong><span>{starter.description}</span><ArrowUpRight size={14} className="starter-arrow" /></button>)}</div></div></div> : <>
-            <ChatView sessionId={selectedSession.id} view={chat.view} onLoadOlder={() => void chat.loadOlder(selectedSession.id)} onRetry={() => void chat.reload(selectedSession.id)} />
+          blankSession ? <div className="new-chat-layout"><div className="new-chat-inner"><div className="new-chat-heading"><span className="workspace-eyebrow">{scope === 'daily' ? <MessageSquare size={14} /> : <Terminal size={14} />}{scope === 'daily' ? '一个轻松交流的空间' : '你的本地编码工作台'}</span><h1>{scope === 'daily' ? '今天，想聊点什么？' : '今天，想构建什么？'}</h1><p>{scope === 'daily' ? '不必关联项目，随时提问、讨论或整理想法。' : '从一个想法开始，让所选模型帮你完成。'}</p></div><div className="workspace-chip" title={selectedProject?.path}>{scope === 'daily' ? <MessageSquare size={14} /> : <Folder size={14} />}{selectedProject?.name || '日常会话'}<span>{scope === 'daily' ? '无文件、终端和联网工具' : '本地项目'}</span></div>{renderComposer(true)}<div className="starter-grid">{(scope === 'daily' ? DAILY_STARTERS : STARTERS).map(starter => <button key={starter.title} type="button" className="starter-card" onClick={() => { setDrafts(current => ({ ...current, [selectedSession.id]: starter.prompt })); document.querySelector<HTMLTextAreaElement>('.composer-card textarea')?.focus(); }}><starter.icon size={18} /><strong>{starter.title}</strong><span>{starter.description}</span><ArrowUpRight size={14} className="starter-arrow" /></button>)}</div></div></div> : <>
+            <ChatView sessionId={selectedSession.id} view={chat.view} positions={chatScrollPositions.current} onLoadOlder={() => void chat.loadOlder(selectedSession.id)} onRetry={() => void chat.reload(selectedSession.id)} />
             <div className="composer-region">
               {chat.view.permissions[0] && <PermissionPanel key={chat.view.permissions[0].requestId} disabled={!chat.connected} request={chat.view.permissions[0]} onRespond={(allow, updatedInput) => chat.respondPermission(selectedSession.id, chat.view.permissions[0].requestId, allow, updatedInput)} />}
               {renderComposer()}
@@ -394,6 +435,7 @@ export default function App() {
         ) : <div className="welcome-panel"><BrandMark size={56} className="welcome-brand" /><span className="workspace-eyebrow">LOCAL FIRST · CLAUDE CODE</span><h1>{scope === 'daily' ? '随时聊，不必先选项目。' : selectedProject ? `在 ${selectedProject.name} 中开始构建` : '你的项目，你的模型，你的工作台。'}</h1><p>{scope === 'daily' ? '日常问答与项目工作分开保存。此空间不提供文件、命令和联网工具。' : selectedProject ? '对话、代码和工具调用，集中在一个专注的空间。沿用你的 CLI 模型与环境配置。' : '连接本地项目，沿用 Claude Code 的模型、环境变量和权限配置。'}</p><button type="button" className="button primary welcome-action" disabled={creating} onClick={() => selectedProject || scope === 'daily' ? void createSession() : setProjectDialog(true)}><Plus size={16} />{selectedProject || scope === 'daily' ? '新建对话' : '导入项目'}</button><div className="welcome-footnote">本机运行 · 模型请求发往你配置的服务商</div></div>}
       </main>
       {projectDialog && <ProjectDialog onClose={() => setProjectDialog(false)} onImport={importProject} />}
+      {engineSwitch && <EngineSwitchDialog profile={engineSwitch} onClose={() => setEngineSwitch(null)} onConfirm={switchEngine} />}
       {historyOpen && <HistoryDialog sessions={visibleSessions} actionError={appError} onClose={() => setHistoryOpen(false)} onOpen={openHistorySession} onAction={handleSessionAction} runningSessionIds={runningSessionIds} forkingId={forkingId} />}
       {removeTarget && <RemoveProjectDialog project={removeTarget} sessionCount={allSessions.filter(session => session.projectId === removeTarget.id).length} onClose={() => setRemoveTarget(null)} onConfirm={removeProject} />}
       {renameTarget && <RenameSessionDialog session={renameTarget} onClose={() => setRenameTarget(null)} onSave={renameSession} />}

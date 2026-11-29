@@ -1,14 +1,17 @@
 import type { DisplayMessage, PermissionRequest, RunEvent, RunSnapshot } from '../shared/types';
 import { applyMessageEvent } from '../shared/message-state';
+import { boundPendingEvents, boundSessionMessages } from './sessionCache';
 
 export type SessionViewState = {
   loaded: boolean;
   hasMore: boolean;
+  hasNewer?: boolean;
   offset: number;
   loadingOlder: boolean;
   messages: DisplayMessage[];
   running: boolean;
   runError: string | null;
+  runOutcome?: 'complete' | 'stopped' | 'failed';
   runId: string | null;
   lastSeqByRun: Record<string, number>;
   pendingEvents: RunEvent[];
@@ -31,14 +34,15 @@ export type SessionAction =
 const emptySession = (): SessionViewState => ({ loaded: false, hasMore: false, offset: 0, loadingOlder: false, messages: [], running: false, runError: null, runId: null, lastSeqByRun: {}, pendingEvents: [], settledMessageIds: [], permissions: [] });
 
 function withSnapshot(session: SessionViewState, run: RunSnapshot | null): SessionViewState {
-  if (!run) return { ...session, running: false, runId: null, permissions: [] };
+  if (!run) return { ...session, running: false, runId: null, runOutcome: undefined, permissions: [] };
   const runMessageIds = new Set(run.messages?.map(message => message.id));
   return {
     ...session,
     running: run.isRunning,
     runId: run.runId,
     runError: run.error || null,
-    messages: run.messages ? [...session.messages.filter(message => !runMessageIds.has(message.id)), ...run.messages] : session.messages,
+    runOutcome: run.isRunning ? undefined : run.error || run.success === false ? 'failed' : run.stopped ? 'stopped' : run.success ? 'complete' : undefined,
+    messages: run.messages && !session.hasNewer ? [...session.messages.filter(message => !runMessageIds.has(message.id)), ...run.messages] : session.messages,
     lastSeqByRun: run.messages ? { [run.runId]: run.lastSeq } : session.lastSeqByRun,
     permissions: run.permissions ?? (run.isRunning ? session.permissions : []),
   };
@@ -47,16 +51,18 @@ function withSnapshot(session: SessionViewState, run: RunSnapshot | null): Sessi
 function applyEvent(session: SessionViewState, event: RunEvent, replay = false): SessionViewState {
   if (session.lastSeqByRun[event.runId] >= event.seq) return session;
   const skipDelta = replay && (event.type === 'block.start' || event.type === 'block.delta') && session.settledMessageIds.includes(event.payload.messageId);
-  const next = { ...session, runId: event.runId, lastSeqByRun: { ...session.lastSeqByRun, [event.runId]: event.seq }, messages: skipDelta ? session.messages : applyMessageEvent(session.messages, event) };
+  const next = { ...session, runId: event.runId, lastSeqByRun: { ...session.lastSeqByRun, [event.runId]: event.seq }, messages: skipDelta || session.hasNewer ? session.messages : applyMessageEvent(session.messages, event) };
   if (event.type === 'run.started') {
     next.running = true;
     next.runError = null;
+    next.runOutcome = undefined;
     next.permissions = [];
     next.lastSeqByRun = { [event.runId]: event.seq };
   }
   if (event.type === 'run.finished') {
     next.running = false;
     next.runError = event.payload.error || null;
+    next.runOutcome = event.payload.error ? 'failed' : event.payload.stopped ? 'stopped' : event.payload.success ? 'complete' : 'failed';
     next.permissions = [];
   }
   if (event.type === 'permission.request') next.permissions = [...next.permissions.filter(item => item.requestId !== event.payload.request.requestId), event.payload.request];
@@ -75,16 +81,19 @@ export function sessionReducer(state: SessionsViewState, action: SessionAction):
     const existingIds = new Set(current.messages.map(message => message.id));
     next = { ...current, messages: [...action.messages.filter(message => !existingIds.has(message.id)), ...current.messages], settledMessageIds: [...new Set([...current.settledMessageIds, ...action.messages.map(message => message.id)])], hasMore: action.hasMore, offset: action.offset, loadingOlder: false };
   } else if (action.type === 'history') {
-    next = withSnapshot({ ...current, loaded: true, messages: action.messages, settledMessageIds: action.messages.map(message => message.id), lastSeqByRun: {}, permissions: [], runError: null, hasMore: action.hasMore ?? false, offset: action.offset ?? 0, loadingOlder: false, pendingEvents: [] }, action.run);
+    next = withSnapshot({ ...current, loaded: true, messages: action.messages, settledMessageIds: action.messages.map(message => message.id), lastSeqByRun: {}, permissions: [], runError: null, hasMore: action.hasMore ?? false, hasNewer: false, offset: action.offset ?? 0, loadingOlder: false, pendingEvents: [] }, action.run);
     for (const event of current.pendingEvents) {
       if (!action.run || action.run.runId === event.runId) next = applyEvent(next, event);
     }
   } else if (action.type === 'subscription') next = withSnapshot(current, action.run);
   else if (action.type === 'event') {
-    if (!current.loaded) next = { ...applyEvent(current, action.event, action.replay), pendingEvents: [...current.pendingEvents, action.event].slice(-5000) };
+    if (!current.loaded) next = { ...applyEvent(current, action.event, action.replay), pendingEvents: boundPendingEvents([...current.pendingEvents, action.event]) };
     else next = applyEvent(current, action.event, action.replay);
   }
-  return { ...state, [sessionId]: next };
+  const result = { ...state };
+  delete result[sessionId];
+  result[sessionId] = boundSessionMessages(next, action.type === 'history.older' || Boolean(next.hasNewer));
+  return result;
 }
 
 export const selectSession = (state: SessionsViewState, sessionId: string | null): SessionViewState => sessionId ? state[sessionId] || emptySession() : emptySession();

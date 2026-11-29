@@ -10,7 +10,7 @@ export function MessageNavigator({ sessionId, messages, scrollRef, hasMore, load
   hasMore: boolean;
   loadingOlder: boolean;
   onLoadOlder: () => void;
-  onNavigate: () => void;
+  onNavigate: (id: string) => void;
 }) {
   const turns = useMemo(() => messages.filter(message => message.role === 'user').map(message => ({
     id: message.id,
@@ -64,12 +64,8 @@ export function MessageNavigator({ sessionId, messages, scrollRef, hasMore, load
     setPreview({ id, left: Math.max(8, bounds.left - Math.min(280, window.innerWidth - 60) - 10), top: Math.max(8, Math.min(bounds.top - 20, window.innerHeight - 150)) });
   };
   const navigate = (id: string) => {
-    const scroll = scrollRef.current;
-    const anchor = scroll?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
-    if (!scroll || !anchor) return;
     setPreview(null);
-    onNavigate();
-    scroll.scrollTo({ top: scroll.scrollTop + anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 20, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    onNavigate(id);
   };
 
   return <nav className="message-navigator" aria-label="对话定位" onMouseLeave={() => setPreview(null)} onKeyDown={event => {

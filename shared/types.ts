@@ -1,13 +1,20 @@
 export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions';
 export type WorkspaceScope = 'project' | 'daily';
+export type AgentEngine = 'claude' | 'antigravity';
+export type GatewayConnection = 'genai' | 'openai';
 export type AgentSettings = { profile: string; effort: string; permissionMode: PermissionMode };
 export type EnvironmentField = { key: string; value?: string; secret: boolean; unset: boolean };
-export type ModelProfile = { name: string; environment: EnvironmentField[] };
-export type ProfileInput = { previousName?: string; name: string; env: Record<string, string | null>; removeKeys?: string[]; confirmProviderChange?: boolean };
+export type ModelProfile = { name: string; engine?: AgentEngine; connection?: GatewayConnection; environment: EnvironmentField[] };
+export type ProfileInput = { previousName?: string; name: string; engine?: AgentEngine; connection?: GatewayConnection; env: Record<string, string | null>; removeKeys?: string[]; confirmProviderChange?: boolean };
+export type AgentCheck = { version: string; loadSession: boolean; model: string; modes: string[]; message: string };
 export type SettingsView = AgentSettings;
 export type SettingsInput = AgentSettings & { confirmFullAccess?: boolean };
-export type SessionPreferences = Partial<Pick<SessionMetadata, 'title' | 'pinned'>>;
+export type SessionPreferences = Partial<Pick<SessionMetadata, 'title' | 'pinned' | 'lastProfile'>>;
 export type RunSelection = { profile?: string; effort?: string; permissionMode?: PermissionMode; confirmFullAccess?: boolean };
+export type AgentCommand = { name: string; description: string; argumentHint: string };
+export type CommandCatalog = { commands: AgentCommand[]; discovered: boolean };
+export type ProjectEntry = { path: string; kind: 'file' | 'directory' };
+export type ProjectSearch = { entries: ProjectEntry[]; truncated: boolean };
 
 export type Project = {
   id: string;
@@ -20,6 +27,8 @@ export type ProjectPreferences = Partial<Pick<Project, 'name' | 'pinned'>>;
 
 export type SessionMetadata = {
   id: string;
+  lastProfile?: string;
+  engine?: AgentEngine;
   projectId: string | null;
   scope?: WorkspaceScope;
   title: string;
@@ -55,7 +64,7 @@ export type ToolBlock = {
   input: Record<string, unknown>;
   output?: string;
   isError?: boolean;
-  status: 'running' | 'complete' | 'error';
+  status: 'running' | 'complete' | 'error' | 'stopped';
 };
 
 export type DisplayBlock = TextBlock | ToolBlock;
@@ -84,11 +93,13 @@ export type RunSnapshot = {
   messages?: DisplayMessage[];
   permissions?: PermissionRequest[];
   error?: string;
+  stopped?: boolean;
+  success?: boolean;
 };
 
 export type RunEventPayload = {
   'run.started': { profile: string; effort: string; requestId?: string };
-  'run.finished': { success: boolean; error?: string };
+  'run.finished': { success: boolean; error?: string; stopped?: boolean };
   'session.bound': { cliSessionId: string; model?: string };
   'message.user': { message: DisplayMessage };
   'message.start': { message: DisplayMessage };

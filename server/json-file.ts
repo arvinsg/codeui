@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 export class JsonFile<Data> {
   private raw: string | null = null;
   private current: Data;
+  private stamp = '';
 
   constructor(readonly filePath: string, initial: Data, private readonly validate: (value: unknown) => asserts value is Data) {
     this.current = initial;
@@ -19,6 +20,8 @@ export class JsonFile<Data> {
       if (this.raw !== null) throw new Error('配置或状态文件已被移除，请恢复文件；未自动回退');
       return structuredClone(this.current);
     }
+    const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    if (stamp === this.stamp) return structuredClone(this.current);
     const raw = fs.readFileSync(this.filePath, 'utf8');
     if (raw !== this.raw) {
       try {
@@ -28,6 +31,7 @@ export class JsonFile<Data> {
         this.raw = raw;
       } catch { throw new Error('配置或状态文件格式无效，请修复 JSON；未自动回退或覆盖文件'); }
     }
+    this.stamp = stamp;
     return structuredClone(this.current);
   }
 
@@ -46,6 +50,7 @@ export class JsonFile<Data> {
         try { fs.writeFileSync(descriptor, raw); fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
         fs.renameSync(temporary, this.filePath);
         this.raw = raw;
+        this.stamp = '';
       } finally { fs.rmSync(temporary, { force: true }); }
     }
     this.current = structuredClone(next);

@@ -1,6 +1,6 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { ChatRun, RunRegistry } from './run-registry.js';
-import { assistantDisplayMessage, stringifyToolContent } from './transcript.js';
+import { assistantDisplayMessage, commandDisplayMessage, stringifyToolContent } from './transcript.js';
 import type { DisplayBlock } from '../shared/types.js';
 
 type RawRecord = Record<string, any>;
@@ -16,6 +16,8 @@ export class StreamProjector {
   project(message: SDKMessage): void {
     const raw = message as unknown as RawRecord;
     if (raw.parent_tool_use_id) return;
+    const command = commandDisplayMessage(raw, this.run.sessionId);
+    if (command) { this.registry.emit(this.run, 'message.complete', { message: command }); return; }
 
     if (raw.type === 'stream_event') {
       this.projectPartial(raw);

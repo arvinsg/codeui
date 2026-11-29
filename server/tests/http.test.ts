@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { ModelProfile, Project, PromptHistoryItem, ServerFrame, SessionSummary, SettingsView } from '../../shared/types.js';
+import type { ModelProfile, Project, ProjectSearch, PromptHistoryItem, ServerFrame, SessionSummary, SettingsView } from '../../shared/types.js';
 
 let directory = '';
 let child: ChildProcess | undefined;
@@ -49,7 +49,57 @@ describe('HTTP and WebSocket boundaries', () => {
     expect(await response.json()).toMatchObject({ code: 'API_ROUTE_NOT_FOUND' });
   });
 
-  it('uses only defaults for sessions, permits deletion and rejects persisted model or permission overrides', async () => {
+  it('reconciles externally removed transcripts without leaving growing state tombstones', async () => {
+    const id = randomUUID();
+    const projectPath = path.join(directory, 'expired-project');
+    const transcripts = path.join(directory, 'claude', 'projects', 'expired-project');
+    const file = path.join(transcripts, `${id}.jsonl`);
+    await mkdir(projectPath);
+    await mkdir(transcripts, { recursive: true });
+    await writeFile(file, JSON.stringify({ type: 'user', sessionId: id, cwd: projectPath, message: { role: 'user', content: '过去的会话' } }) + '\n');
+    const headers = { 'Content-Type': 'application/json' };
+    await fetch(origin + '/api/projects/refresh', { method: 'POST', headers, body: '{}' });
+    expect(await readFile(path.join(directory, 'state.json'), 'utf8')).toContain(id);
+    await rm(file);
+    await fetch(origin + '/api/projects/refresh', { method: 'POST', headers, body: '{}' });
+    expect(await readFile(path.join(directory, 'state.json'), 'utf8')).not.toContain(id);
+    const listed = await fetch(origin + '/api/sessions').then(response => response.json()) as { sessions: SessionSummary[] };
+    expect(listed.sessions.some(session => session.id === id)).toBe(false);
+    expect((await fetch(origin + `/api/sessions/${id}/run`)).status).toBe(404);
+  });
+
+  it('searches only registered project files and serves command discovery without creating sessions', async () => {
+    const headers = { 'Content-Type': 'application/json' };
+    const projectPath = path.join(directory, 'input-project');
+    await mkdir(path.join(projectPath, 'src'), { recursive: true });
+    await writeFile(path.join(projectPath, 'src/main.ts'), 'export const value = 1;');
+    await writeFile(path.join(projectPath, '.env'), 'private');
+    const { project } = await fetch(origin + '/api/projects', { method: 'POST', headers, body: JSON.stringify({ path: projectPath }) }).then(response => response.json()) as { project: Project };
+    const files = await fetch(origin + `/api/projects/${project.id}/files?q=src`).then(response => response.json()) as ProjectSearch;
+    expect(files.entries).toEqual([{ path: 'src/', kind: 'directory' }, { path: 'src/main.ts', kind: 'file' }]);
+    expect((await fetch(origin + `/api/projects/${project.id}/files?q=../`)).status).toBe(400);
+    expect((await fetch(origin + '/api/projects/missing/files')).status).toBe(404);
+    await fetch(origin + '/api/profiles', { method: 'POST', headers, body: JSON.stringify({ name: 'composer-profile', env: { ANTHROPIC_BASE_URL: 'https://unused.example' } }) });
+    const before = await readFile(path.join(directory, 'state.json'), 'utf8');
+    const executable = path.join(directory, 'nonexistent-claude');
+    await writeFile(executable, await readFile('server/tests/fixtures/fake-claude-commands.mjs'), { mode: 0o700 });
+    try {
+      const response = await fetch(origin + `/api/projects/${project.id}/commands?profile=composer-profile`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ commands: [{ name: 'docx', description: 'Word documents', argumentHint: '<file>' }, { name: 'plugin:review', description: 'Plugin skill', argumentHint: '' }], discovered: true });
+      const log = await readFile(path.join(directory, 'command-discovery.jsonl'), 'utf8');
+      expect(log).toContain('--no-session-persistence');
+      expect(log).not.toContain('"type":"user"');
+      await fetch(origin + `/api/projects/${project.id}/commands?profile=composer-profile`);
+      expect(await readFile(path.join(directory, 'command-discovery.jsonl'), 'utf8')).toBe(log);
+      expect(await readFile(path.join(directory, 'state.json'), 'utf8')).toBe(before);
+    } finally {
+      await rm(executable);
+      await fetch(origin + '/api/profiles/composer-profile', { method: 'DELETE', headers, body: '{}' });
+    }
+  });
+
+  it('remembers model names, permits deletion and rejects persisted environment or permission overrides', async () => {
     const headers = { 'Content-Type': 'application/json' };
     const projectPath = path.join(directory, 'configuration-project');
     await mkdir(projectPath);
@@ -68,6 +118,16 @@ describe('HTTP and WebSocket boundaries', () => {
     expect(session).toMatchObject(defaults);
     expect(session).not.toHaveProperty('settingsMode');
     const patch = (input: unknown) => fetch(origin + '/api/sessions/' + session.id, { method: 'PATCH', headers, body: JSON.stringify(input) });
+    expect((await saveProfile({ ...payload, name: '记忆模型' })).status).toBe(200);
+    const remembered = await patch({ lastProfile: '记忆模型' }).then(response => response.json()) as { session: SessionSummary };
+    expect(remembered.session).toMatchObject({ lastProfile: '记忆模型', profile: '记忆模型', updatedAt: session.updatedAt });
+    expect((await patch({ lastProfile: '不存在' })).status).toBe(400);
+    expect((await saveProfile({ previousName: '记忆模型', name: '记忆模型改名', env: {} })).status).toBe(200);
+    const renamedMemory = await fetch(origin + '/api/sessions/' + session.id + '/run').then(response => response.json()) as { session: SessionSummary };
+    expect(renamedMemory.session).toMatchObject({ lastProfile: '记忆模型改名', profile: '记忆模型改名', updatedAt: session.updatedAt });
+    await fetch(origin + '/api/profiles/' + encodeURIComponent('记忆模型改名'), { method: 'DELETE', headers, body: '{}' });
+    const fallback = await fetch(origin + '/api/sessions/' + session.id + '/run').then(response => response.json()) as { session: SessionSummary };
+    expect(fallback.session.profile).toBe(payload.name);
     for (const input of [{ profile: payload.name }, { effort: 'low' }, { permissionMode: 'bypassPermissions', confirmFullAccess: true }, { settingsMode: 'inherit' }]) expect((await patch(input)).status).toBe(400);
     expect((await patch({ title: '保留标题', pinned: true })).status).toBe(200);
     const state = await readFile(path.join(directory, 'state.json'), 'utf8');
@@ -91,7 +151,7 @@ describe('HTTP and WebSocket boundaries', () => {
     const renamed = await saveProfile({ previousName: '替代 / 模型', name: '新名字 / 工作', env: {} });
     expect(renamed.status).toBe(200);
     expect(await fetch(origin + '/api/settings/' + project.id).then(response => response.json())).toMatchObject({ settings: { profile: '新名字 / 工作' } });
-    expect(await fetch(origin + '/api/storage').then(response => response.json())).toMatchObject({ configurationPath: path.join(directory, 'config.json'), statePath: path.join(directory, 'state.json') });
+    expect(await fetch(origin + '/api/storage').then(response => response.json())).toMatchObject({ configurationPath: path.join(directory, 'config.json'), statePath: path.join(directory, 'state.json'), agentDirectory: path.join(directory, 'agents') });
   });
 
   it('creates daily sessions without fake projects and rejects permission escalation over HTTP and WebSocket', async () => {
@@ -130,7 +190,7 @@ describe('HTTP and WebSocket boundaries', () => {
     const { project } = await imported.json() as { project: { id: string } };
     const invalid = await fetch(`${origin}/api/projects/${project.id}/sessions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ permissionMode: 'bypassPermissions' }) });
     expect(invalid.status).toBe(400);
-    expect(await invalid.json()).toEqual({ error: '会话只保存标题和置顶信息；模型、推理强度和临时权限在发送时选择，不写入会话配置' });
+    expect(await invalid.json()).toEqual({ error: '会话只保存标题、置顶和上次选择的模型；推理强度和临时权限不写入会话配置' });
   });
 
   it('rejects WebSocket handshakes from unrelated websites', async () => {

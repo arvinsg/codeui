@@ -12,10 +12,16 @@ import { AuthService } from './auth.js';
 import { installAuthentication } from './auth-http.js';
 import { ConfigurationStore } from './configuration.js';
 import { acquireDataLock } from './data-lock.js';
-import { ClaudeRuntime } from './runtime.js';
+import { AgentRuntime } from './runtime.js';
+import { checkAntigravity } from './antigravity.js';
+import { agentDirectory, AgentHistory } from './agent-history.js';
 import { RunRegistry } from './run-registry.js';
 import { AppStore, type SessionRecord } from './store.js';
-import { discoverSessions, findSessionTranscript, readPromptHistory, readSessionMessagesPage } from './transcript.js';
+import { findSessionTranscript, readPromptHistory, readSessionMessagesPage } from './transcript.js';
+import { synchronizeSessionStorage } from './session-maintenance.js';
+import { ProjectFiles } from './project-files.js';
+import { commandCatalog, commandCatalogKey } from './command-catalog.js';
+import { discoverCommands } from './command-discovery.js';
 import type { ServerFrame } from '../shared/types.js';
 import { parseCommand, projectPreferences, sessionPreferences } from './validation.js';
 
@@ -26,7 +32,8 @@ const store = new AppStore();
 const configuration = new ConfigurationStore();
 const auth = new AuthService(() => configuration.auth(), `${config.publicOrigin ? '__Host-' : ''}arvin_session_${config.port}`, Date.now, Boolean(config.publicOrigin));
 const runs = new RunRegistry();
-const runtime = new ClaudeRuntime(store, runs, configuration);
+const runtime = new AgentRuntime(store, runs, configuration);
+const projectFiles = new ProjectFiles();
 const app = express();
 const server = createServer(app);
 const sockets = new Set<WebSocket>();
@@ -64,10 +71,10 @@ app.use(express.json({ limit: '1mb' }));
 
 const toSessionSummary = (session: SessionRecord) => configuration.summary(session);
 
-async function synchronizeSessions(): Promise<number> {
-  const discovered = await discoverSessions();
-  for (const session of discovered) store.upsertDiscoveredSession(session);
-  return discovered.length;
+let synchronization: Promise<number> | undefined;
+function synchronizeSessions(): Promise<number> {
+  synchronization ??= synchronizeSessionStorage(store, runs).finally(() => { synchronization = undefined; });
+  return synchronization;
 }
 
 app.get('/api/health', async (_req, res, next) => {
@@ -79,10 +86,22 @@ app.get('/api/health', async (_req, res, next) => {
   }
 });
 
-app.get('/api/storage', (_req, res) => res.json({ configurationPath: config.settingsPath, statePath: config.statePath, transcriptDirectory: path.join(config.claudeConfigDir, 'projects'), dailyDirectory: config.dailyDirectory }));
+app.get('/api/storage', (_req, res) => res.json({ configurationPath: config.settingsPath, statePath: config.statePath, transcriptDirectory: path.join(config.claudeConfigDir, 'projects'), agentDirectory: config.agentDirectory, dailyDirectory: config.dailyDirectory }));
 app.get('/api/profiles', (_req, res) => res.json({ profiles: configuration.profiles(), defaultProfile: configuration.defaults('global').profile }));
 app.post('/api/profiles', (req, res, next) => {
-  try { res.json({ profile: configuration.saveProfile(req.body) }); } catch (error) { next(error); }
+  try {
+    const profile = configuration.saveProfile(req.body);
+    if (req.body.previousName && req.body.previousName !== profile.name) store.renameProfile(req.body.previousName, profile.name);
+    res.json({ profile });
+  } catch (error) { next(error); }
+});
+let agentCheckRunning = false;
+app.post('/api/profiles/:name/check', async (req, res, next) => {
+  if (agentCheckRunning) { res.status(409).json({ error: '正在检查 Agent 连接，请稍候' }); return; }
+  agentCheckRunning = true;
+  try { res.json(await checkAntigravity(configuration.prepare(req.params.name))); }
+  catch (error) { next(error); }
+  finally { agentCheckRunning = false; }
 });
 app.delete('/api/profiles/:name', (req, res, next) => {
   try {
@@ -164,6 +183,25 @@ app.get('/api/projects/:projectId/sessions', (req, res) => {
   res.json({ sessions: store.listSessions(req.params.projectId).map(toSessionSummary) });
 });
 
+app.get('/api/projects/:projectId/files', async (req, res, next) => {
+  try {
+    const project = store.getProject(req.params.projectId);
+    if (!project) { res.status(404).json({ error: '项目不存在或已移除' }); return; }
+    if (req.query.q !== undefined && typeof req.query.q !== 'string') throw new Error('文件搜索参数无效');
+    res.json(await projectFiles.search(project.path, req.query.q as string || ''));
+  } catch (error) { next(error); }
+});
+
+app.get('/api/projects/:projectId/commands', async (req, res, next) => {
+  try {
+    const project = store.getProject(req.params.projectId);
+    if (!project) { res.status(404).json({ error: '项目不存在或已移除' }); return; }
+    if (typeof req.query.profile !== 'string') throw new Error('请选择模型');
+    const profile = configuration.prepare(req.query.profile);
+    res.json(await commandCatalog.load(commandCatalogKey(project.id, req.query.profile, profile.engine, profile.env), signal => discoverCommands(project.path, profile, signal)));
+  } catch (error) { next(error); }
+});
+
 app.post('/api/projects/:projectId/sessions', (req, res, next) => {
   try {
     if (!store.getProject(req.params.projectId)) { res.status(404).json({ error: '项目不存在或已移除' }); return; }
@@ -201,7 +239,7 @@ app.get('/api/sessions/:sessionId/messages', async (req, res, next) => {
     const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
     const limit = Math.min(200, Math.max(20, Math.floor(Number(req.query.limit) || 100)));
     const before = typeof req.query.before === 'string' ? req.query.before : undefined;
-    const page = session.jsonlPath && fs.existsSync(session.jsonlPath)
+    const page = session.engine === 'antigravity' ? await new AgentHistory(session.id).page(limit, offset, before) : session.jsonlPath && fs.existsSync(session.jsonlPath)
       ? await readSessionMessagesPage(session.jsonlPath, session.id, limit, offset, before)
       : { messages: [], total: 0, hasMore: false, offset: 0 };
     res.json({ ...page, run: runs.snapshot(session.id) });
@@ -215,6 +253,10 @@ app.patch('/api/sessions/:sessionId', (req, res, next) => {
     const current = store.getSession(req.params.sessionId);
     if (!current) { res.status(404).json({ error: '会话不存在或所在项目已移除' }); return; }
     const preferences = sessionPreferences(req.body);
+    if (preferences.lastProfile !== undefined) {
+      configuration.prepare(preferences.lastProfile);
+      configuration.resolve(current, { profile: preferences.lastProfile });
+    }
     const session = store.updateSession(req.params.sessionId, preferences);
     res.json({ session: toSessionSummary(session) });
   } catch (error) {
@@ -230,6 +272,7 @@ app.post('/api/sessions/:sessionId/fork', async (req, res, next) => {
       res.status(404).json({ error: 'Session not found' });
       return;
     }
+    if (source.engine === 'antigravity') { res.status(409).json({ error: 'Antigravity 暂不支持原生会话分支，请新建对话；不会伪造上下文' }); return; }
     if (runs.isBusy(source.id)) {
       res.status(409).json({ error: '当前会话正在运行或处理中，请稍后再 Fork' });
       return;
@@ -248,6 +291,7 @@ app.post('/api/sessions/:sessionId/fork', async (req, res, next) => {
     else store.upsertDiscoveredSession({ id: forked.sessionId, projectPath: source.projectPath, title, jsonlPath, createdAt: now, updatedAt: now });
     const session = store.updateSession(forked.sessionId, {
       title,
+      ...(source.lastProfile ? { lastProfile: source.lastProfile } : {}),
     });
     res.status(201).json({ session: toSessionSummary(session) });
   } catch (error) {
@@ -267,6 +311,7 @@ app.delete('/api/sessions/:sessionId', async (req, res, next) => {
     }
     release = runs.reserveIdleSession(sessionId);
     const session = store.getSession(sessionId);
+    if (session?.engine === 'antigravity') await fs.promises.rm(agentDirectory(sessionId), { recursive: true, force: true });
     if (session?.jsonlPath) {
       const root = path.resolve(config.claudeConfigDir, 'projects');
       const transcriptPath = path.resolve(session.jsonlPath);
@@ -289,6 +334,7 @@ app.delete('/api/sessions/:sessionId', async (req, res, next) => {
       }
     }
     store.deleteSession(sessionId);
+    runs.forget(sessionId);
     res.json({ ok: true });
   } catch (error) {
     next(error);
@@ -381,13 +427,17 @@ wss.on('connection', (socket, request) => {
   });
 });
 
-await synchronizeSessions();
+await synchronizeSessions().catch(error => console.error('启动时历史不可用，保留已有状态：', error instanceof Error ? error.message : String(error)));
+const storageSweep = setInterval(() => { void synchronizeSessions().catch(error => console.error('会话同步失败，未清理状态：', error instanceof Error ? error.message : String(error))); }, 60_000);
+storageSweep.unref();
 server.listen(config.port, config.host, () => {
   console.log(`Arvin UI server: http://${config.host}:${config.port}`);
 });
 
 const shutdown = async (): Promise<void> => {
   clearInterval(authSweep);
+  clearInterval(storageSweep);
+  await commandCatalog.shutdown();
   await runtime.shutdown();
   for (const socket of sockets) socket.close(1001, 'Server shutting down');
   wss.close();

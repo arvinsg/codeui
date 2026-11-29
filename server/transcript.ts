@@ -3,6 +3,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { createHash } from 'node:crypto';
 import { config } from './config.js';
+import { readIndexedHistory } from './history-index.js';
 import type { DisplayBlock, DisplayMessage, PromptHistoryItem, ToolBlock } from '../shared/types.js';
 
 type RawRecord = Record<string, any>;
@@ -23,9 +24,15 @@ export const stringifyToolContent = (content: unknown): string => {
   return text.length > MAX_TOOL_OUTPUT ? `${text.slice(0, MAX_TOOL_OUTPUT)}\n\n… 输出过长，已在服务端截断 …` : text;
 };
 
-const cleanUserText = (text: string): string => text
-  .replace(/<(system-reminder|delta-environment|delta-thread-history|environment_context)>[\s\S]*?<\/\1>/g, '')
-  .trim();
+const cleanUserText = (text: string): string => {
+  const cleaned = text.replace(/<(system-reminder|delta-environment|delta-thread-history|environment_context)>[\s\S]*?<\/\1>/g, '').trim();
+  if (/^<command-(?:name|message)>/.test(cleaned)) {
+    const name = /<command-name>([^<]+)<\/command-name>/.exec(cleaned)?.[1];
+    const args = /<command-args>([\s\S]*?)<\/command-args>/.exec(cleaned)?.[1];
+    if (name) return `${name}${args ? ` ${args}` : ''}`;
+  }
+  return cleaned;
+};
 
 const visibleUserText = (content: unknown): string => {
   const parts = Array.isArray(content)
@@ -81,6 +88,21 @@ export function userDisplayMessage(raw: RawRecord, sessionId: string): DisplayMe
   };
 }
 
+export function commandDisplayMessage(raw: RawRecord, sessionId: string): DisplayMessage | null {
+  if (raw.parent_tool_use_id || raw.isSidechain === true) return null;
+  let text = '';
+  if (raw.type === 'system' && raw.subtype === 'local_command_output' && typeof raw.content === 'string') text = raw.content;
+  else if (raw.type === 'system' && raw.subtype === 'compact_boundary') text = '上下文已压缩，可以继续当前会话。';
+  else if ((!raw.type || raw.type === 'user') && raw.message?.role === 'user') {
+    const content = raw.message.content;
+    const parts = typeof content === 'string' ? [content] : Array.isArray(content) ? content.filter(part => part?.type === 'text').map(part => String(part.text || '')) : [];
+    text = parts.flatMap(part => [...part.matchAll(/<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/g)].map(match => match[1])).join('\n');
+  }
+  if (!text.trim()) return null;
+  const id = String(raw.uuid || `command:${createHash('sha256').update(JSON.stringify(raw)).digest('hex').slice(0, 24)}`);
+  return { id, sessionId, role: 'assistant', createdAt: String(raw.timestamp || ''), blocks: [{ id: `${id}:command`, kind: 'text', text: stringifyToolContent(text.trim()) }] };
+}
+
 function attachToolResult(messages: DisplayMessage[], toolUseId: string, output: string, isError: boolean): boolean {
   for (const message of messages) {
     for (const block of message.blocks) {
@@ -105,7 +127,7 @@ export function attachUserToolResults(raw: RawRecord, messages: DisplayMessage[]
   }
 }
 
-async function* linesOf(filePath: string): AsyncGenerator<RawRecord> {
+async function* linesOf(filePath: string, strict = false): AsyncGenerator<RawRecord> {
   const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
   const reader = readline.createInterface({ input: stream, crlfDelay: Infinity });
   try {
@@ -114,6 +136,7 @@ async function* linesOf(filePath: string): AsyncGenerator<RawRecord> {
       try {
         yield JSON.parse(line) as RawRecord;
       } catch {
+        if (strict) throw new Error('CLI 提问历史格式不完整，暂不回收删除标记');
         // Claude may be appending the final line while history is being read.
       }
     }
@@ -148,10 +171,16 @@ function mergeHistoryMessage(messages: DisplayMessage[], incoming: DisplayMessag
 }
 
 export async function readSessionMessages(filePath: string, sessionId: string, limit = 200): Promise<DisplayMessage[]> {
+  return (await readSessionMessagesPage(filePath, sessionId, limit)).messages;
+}
+
+function projectRecords(records: RawRecord[], sessionId: string): DisplayMessage[] {
   const messages: DisplayMessage[] = [];
-  for await (const raw of linesOf(filePath)) {
+  for (const raw of records) {
     if (raw.sessionId && raw.sessionId !== sessionId) continue;
     if (raw.isSidechain === true || raw.parent_tool_use_id) continue;
+    const command = commandDisplayMessage(raw, sessionId);
+    if (command) { mergeHistoryMessage(messages, command); continue; }
     if (raw.message?.role === 'assistant') {
       const message = assistantDisplayMessage(raw, sessionId, String(raw.uuid || ''), String(raw.timestamp || ''));
       if (message) mergeHistoryMessage(messages, message);
@@ -166,7 +195,7 @@ export async function readSessionMessages(filePath: string, sessionId: string, l
       if (block.kind === 'tool' && block.status === 'running') block.status = 'complete';
     }
   }
-  return limit > 0 ? messages.slice(-limit) : messages;
+  return messages;
 }
 
 const walkTranscripts = async (directory: string, depth = 0): Promise<string[]> => {
@@ -174,8 +203,9 @@ const walkTranscripts = async (directory: string, depth = 0): Promise<string[]> 
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(directory, { withFileTypes: true });
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
   }
   const files: string[] = [];
   for (const entry of entries) {
@@ -231,10 +261,31 @@ export async function discoverSessions(): Promise<DiscoveredSession[]> {
   const files = await walkTranscripts(root);
   const sessions: DiscoveredSession[] = [];
   for (const file of files) {
-    const session = await summarizeTranscript(file);
-    if (session) sessions.push(session);
+    try {
+      const stat = await fs.promises.stat(file);
+      const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+      const cached = transcriptSummaries.get(file);
+      const session = cached?.signature === signature ? cached.session : await summarizeTranscript(file);
+      transcriptSummaries.set(file, { signature, session });
+      if (session) sessions.push(session);
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
+  const present = new Set(files);
+  for (const file of transcriptSummaries.keys()) if (!present.has(file)) transcriptSummaries.delete(file);
+  while (transcriptSummaries.size > 10_000) transcriptSummaries.delete(transcriptSummaries.keys().next().value!);
   return sessions;
+}
+
+const transcriptSummaries = new Map<string, { signature: string; session: DiscoveredSession | null }>();
+
+export async function referencedClaudeSessions(): Promise<Set<string>> {
+  const files = await walkTranscripts(path.join(config.claudeConfigDir, 'projects'));
+  const ids = new Set(files.map(file => path.basename(file, '.jsonl')));
+  const history = path.join(config.claudeConfigDir, 'history.jsonl');
+  try {
+    for await (const raw of linesOf(history, true)) if (typeof raw.sessionId === 'string') ids.add(raw.sessionId);
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  return ids;
 }
 
 export async function findSessionTranscript(sessionId: string): Promise<string | null> {
@@ -249,12 +300,20 @@ export async function readSessionMessagesPage(filePath: string, sessionId: strin
   hasMore: boolean;
   offset: number;
 }> {
-  const all = await readSessionMessages(filePath, sessionId, 0);
-  const anchor = before ? all.findIndex(message => message.id === before) : -1;
-  const end = anchor >= 0 ? anchor : Math.max(0, all.length - offset);
-  const start = Math.max(0, end - limit);
-  const messages = all.slice(start, end);
-  return { messages, total: all.length, hasMore: start > 0, offset: all.length - start };
+  return readIndexedHistory(filePath, `claude:${sessionId}`, raw => {
+    if ((raw.sessionId && raw.sessionId !== sessionId) || raw.isSidechain === true || raw.parent_tool_use_id) return {};
+    const command = commandDisplayMessage(raw, sessionId);
+    if (command) return { id: command.id };
+    if (raw.message?.role === 'assistant') {
+      const message = assistantDisplayMessage(raw, sessionId, String(raw.uuid || ''), String(raw.timestamp || ''));
+      return message ? { id: message.id, tools: message.blocks.flatMap(block => block.kind === 'tool' ? [block.toolUseId] : []) } : {};
+    }
+    if (raw.message?.role === 'user') return {
+      id: userDisplayMessage(raw, sessionId)?.id,
+      results: Array.isArray(raw.message.content) ? raw.message.content.filter((part: RawRecord) => part?.type === 'tool_result' && part.tool_use_id).map((part: RawRecord) => String(part.tool_use_id)) : [],
+    };
+    return {};
+  }, records => projectRecords(records, sessionId), limit, offset, before);
 }
 
 export async function readPromptHistory(restorableIds: Set<string>, excludedIds: Set<string> = new Set(), excludedProjectPaths: Set<string> = new Set()): Promise<PromptHistoryItem[]> {

@@ -32,9 +32,9 @@ export function applyMessageEvent(messages: DisplayMessage[], event: RunEvent): 
     ...message,
     blocks: message.blocks.map(block => block.id === event.payload.blockId && block.kind !== 'tool' ? { ...block, text: block.text + event.payload.delta } : block),
   });
-  if (event.type === 'tool.result') return messages.map(message => ({ ...message, blocks: message.blocks.map(block => block.kind === 'tool' && block.toolUseId === event.payload.toolUseId
+  if (event.type === 'tool.result') return messages.map(message => !message.blocks.some(block => block.kind === 'tool' && block.toolUseId === event.payload.toolUseId) ? message : ({ ...message, blocks: message.blocks.map(block => block.kind === 'tool' && block.toolUseId === event.payload.toolUseId
     ? { ...block, output: event.payload.output, isError: event.payload.isError, status: event.payload.isError ? 'error' : 'complete' } : block) }));
-  if (event.type === 'run.finished') return messages.map(message => ({ ...message, blocks: message.blocks.map(block => block.kind === 'tool' && block.status === 'running'
-    ? { ...block, status: event.payload.success ? 'complete' : 'error' } : block) }));
+  if (event.type === 'run.finished') return messages.map(message => !message.blocks.some(block => block.kind === 'tool' && block.status === 'running') ? message : ({ ...message, blocks: message.blocks.map(block => block.kind === 'tool' && block.status === 'running'
+    ? { ...block, status: event.payload.stopped ? 'stopped' : event.payload.success ? 'complete' : 'error' } : block) }));
   return messages;
 }

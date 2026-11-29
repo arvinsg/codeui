@@ -86,6 +86,7 @@ describe('HTTP and WebSocket token authentication', () => {
       expect(await response.text()).not.toContain(token);
     }
     expect((await fetch(fixture.origin + '/api/projects', { method: 'POST', headers, body: '{}' })).status).toBe(401);
+    expect((await fetch(fixture.origin + '/api/profiles/test/check', { method: 'POST', headers, body: '{}' })).status).toBe(401);
   });
 
   it('requires the origin and CSRF boundary, and never accepts a token in the URL', async () => {

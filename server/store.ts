@@ -4,9 +4,10 @@ import path from 'node:path';
 import { config } from './config.js';
 import { JsonFile } from './json-file.js';
 import { compareSessions } from '../shared/session-order.js';
-import type { Project, ProjectPreferences, SessionPreferences, SessionMetadata } from '../shared/types.js';
+import type { DiscoveredSession } from './transcript.js';
+import type { AgentEngine, Project, ProjectPreferences, SessionPreferences, SessionMetadata } from '../shared/types.js';
 
-export type SessionRecord = SessionMetadata & { projectPath: string; jsonlPath: string | null; isEmpty?: boolean };
+export type SessionRecord = SessionMetadata & { projectPath: string; jsonlPath: string | null; cliSessionId?: string; isEmpty?: boolean };
 type StoredProject = Project & { archived: boolean; createdAt: string; updatedAt: string };
 type StoredSession = Omit<SessionRecord, 'isEmpty'> & { titleOverridden: boolean };
 export type AppState = { version: 2; projects: StoredProject[]; sessions: StoredSession[]; deletedSessionIds: string[] };
@@ -16,7 +17,7 @@ const normalizedPath = (directory: string): string => {
 };
 const projectIdForPath = (directory: string) => createHash('sha256').update(directory).digest('hex').slice(0, 16);
 const toProject = ({ id, name, path: directory, pinned }: StoredProject): Project => ({ id, name, path: directory, pinned });
-const toSession = ({ titleOverridden, ...session }: StoredSession): SessionRecord => ({ ...session, isEmpty: !titleOverridden && !session.pinned && !session.jsonlPath && session.title === '新会话' });
+const toSession = ({ titleOverridden, ...session }: StoredSession): SessionRecord => ({ ...session, isEmpty: !titleOverridden && !session.pinned && !session.jsonlPath && !session.cliSessionId && session.title === '新会话' });
 function validateState(value: unknown): asserts value is AppState {
   const state = value as AppState;
   if (!state || state.version !== 2 || !Array.isArray(state.projects) || !Array.isArray(state.sessions) || !Array.isArray(state.deletedSessionIds)) throw new Error('状态结构无效');
@@ -30,6 +31,9 @@ function validateState(value: unknown): asserts value is AppState {
     if (!session || typeof session.id !== 'string' || sessionIds.has(session.id) || !path.isAbsolute(session.projectPath) || typeof session.title !== 'string' || typeof session.titleOverridden !== 'boolean' || typeof session.pinned !== 'boolean' || typeof session.updatedAt !== 'string' || typeof session.createdAt !== 'string' || ['profile', 'effort', 'permissionMode', 'settingsMode'].some(key => key in session) || (session.jsonlPath !== null && typeof session.jsonlPath !== 'string')) throw new Error('会话记录无效');
     if (session.scope === 'daily' ? session.projectId !== null : session.scope !== 'project' || !projectIds.has(session.projectId || '')) throw new Error('会话项目无效');
     sessionIds.add(session.id);
+    if (session.engine !== undefined && !['claude', 'antigravity'].includes(session.engine)) throw new Error('会话执行引擎无效');
+    if (session.lastProfile !== undefined && (typeof session.lastProfile !== 'string' || !session.lastProfile.trim() || session.lastProfile.length > 80)) throw new Error('会话模型名称无效');
+    if (session.cliSessionId !== undefined && (session.engine !== 'antigravity' || typeof session.cliSessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(session.cliSessionId))) throw new Error('Agent 会话 ID 无效');
   }
   if (!state.deletedSessionIds.every(id => typeof id === 'string' && !sessionIds.has(id))) throw new Error('已删除会话记录无效');
 }
@@ -105,29 +109,61 @@ export class AppStore {
     const id = sessionId || randomUUID();
     if (state.sessions.some(session => session.id === id) || state.deletedSessionIds.includes(id)) throw new Error('会话 ID 已存在');
     const now = new Date().toISOString();
-    const session: StoredSession = { id, projectId, scope: projectId === null ? 'daily' : 'project', projectPath: project?.path || dailyDirectory || path.join(config.dailyDirectory, id), title: input.title?.trim() || '新会话', titleOverridden: Boolean(input.title?.trim()), pinned: input.pinned || false, jsonlPath: null, createdAt: now, updatedAt: now };
+    const session: StoredSession = { id, projectId, scope: projectId === null ? 'daily' : 'project', projectPath: project?.path || dailyDirectory || path.join(config.dailyDirectory, id), title: input.title?.trim() || '新会话', titleOverridden: Boolean(input.title?.trim()), pinned: input.pinned || false, ...(input.lastProfile ? { lastProfile: input.lastProfile } : {}), jsonlPath: null, createdAt: now, updatedAt: now };
     state.sessions.push(session);
     this.file.write(state);
     return toSession(session);
   }
 
-  upsertDiscoveredSession(input: { id: string; projectPath: string; title: string; jsonlPath: string; createdAt: string; updatedAt: string }): void {
-    let state = this.file.read();
-    if (state.deletedSessionIds.includes(input.id)) return;
-    let session = state.sessions.find(entry => entry.id === input.id);
-    if (!session) {
-      const relative = path.relative(normalizedPath(config.dailyDirectory), normalizedPath(input.projectPath));
-      if (relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))) return;
-      const project = this.ensureDiscoveredProject(input.projectPath);
-      state = this.file.read();
-      session = { ...input, projectId: project.id, projectPath: project.path, scope: 'project', titleOverridden: false, pinned: false };
-      state.sessions.push(session);
-    } else {
-      if (session.scope !== 'daily' && !session.titleOverridden && input.title) session.title = input.title;
-      session.jsonlPath = input.jsonlPath;
-      session.updatedAt = session.updatedAt > input.updatedAt ? session.updatedAt : input.updatedAt;
+  upsertDiscoveredSession(input: DiscoveredSession): void { this.synchronizeDiscoveredSessions([input]); }
+
+  synchronizeDiscoveredSessions(discovered: DiscoveredSession[]): void {
+    const state = this.file.read();
+    const sessions = new Map(state.sessions.map(session => [session.id, session]));
+    const projects = new Map(state.projects.map(project => [project.path, project]));
+    const deleted = new Set(state.deletedSessionIds);
+    const daily = normalizedPath(config.dailyDirectory);
+    let changed = false;
+    for (const input of discovered) {
+      if (deleted.has(input.id)) continue;
+      const session = sessions.get(input.id);
+      if (session?.engine === 'antigravity') continue;
+      if (!session) {
+        const directory = normalizedPath(input.projectPath);
+        const relative = path.relative(daily, directory);
+        if (relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))) continue;
+        let project = projects.get(directory);
+        if (!project) {
+          const now = new Date().toISOString();
+          project = { id: projectIdForPath(directory), path: directory, name: path.basename(directory), archived: false, pinned: false, createdAt: now, updatedAt: now };
+          state.projects.push(project);
+          projects.set(directory, project);
+        }
+        const created: StoredSession = { ...input, projectId: project.id, projectPath: project.path, scope: 'project', titleOverridden: false, pinned: false };
+        state.sessions.push(created);
+        sessions.set(input.id, created);
+        changed = true;
+      } else {
+        const title = session.scope !== 'daily' && !session.titleOverridden && input.title ? input.title : session.title;
+        const updatedAt = session.updatedAt > input.updatedAt ? session.updatedAt : input.updatedAt;
+        if (session.title !== title || session.jsonlPath !== input.jsonlPath || session.updatedAt !== updatedAt) {
+          Object.assign(session, { title, updatedAt, jsonlPath: input.jsonlPath });
+          changed = true;
+        }
+      }
     }
-    this.file.write(state);
+    if (changed) this.file.write(state);
+  }
+
+  pruneMissingSessions(isMissing: (session: SessionRecord) => boolean, referencedIds?: Set<string>): string[] {
+    const state = this.file.read();
+    const removed = state.sessions.filter(isMissing).map(session => session.id);
+    const removedIds = new Set(removed);
+    state.sessions = state.sessions.filter(session => !removedIds.has(session.id));
+    const previous = state.deletedSessionIds.length;
+    if (referencedIds) state.deletedSessionIds = state.deletedSessionIds.filter(id => referencedIds.has(id));
+    if (removed.length || previous !== state.deletedSessionIds.length) this.file.write(state);
+    return removed;
   }
 
   getSession(id: string): SessionRecord | null {
@@ -151,12 +187,20 @@ export class AppStore {
       if (input[key] !== undefined) Object.assign(session, { [key]: input[key] });
     }
     if (input.title?.trim()) { session.title = input.title.trim(); session.titleOverridden = true; }
-    if (!Object.keys(input).every(key => key === 'pinned')) session.updatedAt = new Date().toISOString();
+    if (input.lastProfile !== undefined) session.lastProfile = input.lastProfile;
+    if (!Object.keys(input).every(key => key === 'pinned' || key === 'lastProfile')) session.updatedAt = new Date().toISOString();
     this.file.write(state);
     return toSession(session);
   }
 
   isSessionDeleted(id: string): boolean { return this.file.read().deletedSessionIds.includes(id); }
+
+  renameProfile(previous: string, name: string): void {
+    const state = this.file.read();
+    let changed = false;
+    for (const session of state.sessions) if (session.lastProfile === previous) { session.lastProfile = name; changed = true; }
+    if (changed) this.file.write(state);
+  }
   listDeletedSessionIds(): Set<string> { return new Set(this.file.read().deletedSessionIds); }
 
   deleteSession(id: string): void {
@@ -173,5 +217,17 @@ export class AppStore {
     session.jsonlPath = jsonlPath;
     session.updatedAt = new Date().toISOString();
     this.file.write(state);
+  }
+
+  bindEngine(id: string, engine: AgentEngine, cliSessionId?: string): SessionRecord {
+    const state = this.file.read();
+    const session = state.sessions.find(entry => entry.id === id);
+    if (!session) throw new Error('会话不存在');
+    const previous = session.engine ?? (session.jsonlPath ? 'claude' : undefined);
+    if (previous && previous !== engine) throw new Error('不能在已有会话中切换执行引擎');
+    session.engine = engine;
+    if (cliSessionId) session.cliSessionId = cliSessionId;
+    this.file.write(state);
+    return toSession(session);
   }
 }

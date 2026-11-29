@@ -1,12 +1,13 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { ChevronLeft, Plus, Settings2, Trash2, X } from 'lucide-react';
 import { api } from '../api';
-import type { AgentSettings, EnvironmentField, ModelProfile, Project, SettingsView } from '../../shared/types';
+import type { AgentEngine, GatewayConnection, AgentSettings, EnvironmentField, ModelProfile, Project, SettingsView } from '../../shared/types';
 import { useDialogFocus } from './useDialogFocus';
 import { FullAccessWarning } from './PermissionControls';
 
 const ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL', 'API_TIMEOUT_MS', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'];
 const SECRET_KEYS = new Set(['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY']);
+const GATEWAY_FIELDS = [['AGY_LLM_GATEWAY_URL', '网关地址'], ['AGY_LLM_GATEWAY_API_KEY', 'API Key'], ['AGY_LLM_GATEWAY_MODELS', '模型 ID']];
 type EnvDraft = { id: string; key: string; value: string; mode: 'keep' | 'set' | 'unset'; saved?: boolean };
 const envDrafts = (fields: EnvironmentField[]): EnvDraft[] => fields.map(field => ({ id: field.key, key: field.key, value: field.value || '', mode: field.unset ? 'unset' : 'keep', saved: true }));
 const envChanges = (rows: EnvDraft[], original: EnvironmentField[]) => ({
@@ -41,16 +42,17 @@ function StorageSettings() {
   const [storage, setStorage] = useState<Awaited<ReturnType<typeof api.storage>> | null>(null);
   const [error, setError] = useState('');
   useEffect(() => { let active = true; api.storage().then(value => { if (active) setStorage(value); }).catch(cause => { if (active) setError(String(cause)); }); return () => { active = false; }; }, []);
-  return <div className="storage-settings"><h3>本地文件，不使用数据库</h3><p className="settings-note">界面和手动编辑使用同一份 JSON 配置。保存后下一次请求生效；刷新页面可更新模型列表。无效配置会报错，不会自动切换服务。</p>{storage && <dl>{[['模型与默认设置', storage.configurationPath], ['项目与会话管理信息', storage.statePath], ['Claude 原生聊天记录', storage.transcriptDirectory], ['日常问答工作目录', storage.dailyDirectory]].map(([label, directory]) => <div key={label}><dt>{label}</dt><dd><code>{directory}</code></dd></div>)}</dl>}<p className="settings-note">配置中的密钥以本地明文保存，文件权限为 0600。备份时请保护好这些文件。聊天记录仍由 Claude CLI 保存；续聊、分支和删除可操作记录，但 Arvin 设置不会修改 CLI 配置、认证或登录状态。</p>{error && <p role="alert">{error}</p>}</div>;
+  return <div className="storage-settings"><h3>本地文件，不使用数据库</h3><p className="settings-note">界面和手动编辑使用同一份 JSON 配置。保存后下一次请求生效；刷新页面可更新模型列表。无效配置会报错，不会自动切换服务。</p>{storage && <dl>{[['模型与默认设置', storage.configurationPath], ['项目与会话管理信息', storage.statePath], ['Claude 原生聊天记录', storage.transcriptDirectory], ['Antigravity 会话与原生上下文', storage.agentDirectory], ['日常问答工作目录', storage.dailyDirectory]].map(([label, directory]) => <div key={label}><dt>{label}</dt><dd><code>{directory}</code></dd></div>)}</dl>}<p className="settings-note">配置中的密钥以本地明文保存，文件权限为 0600。备份时请保护好这些文件。Claude 使用 CLI 原生聊天记录；Antigravity 的展示记录与原生上下文保存在独立会话目录，备份时需完整保留。Arvin 设置不会修改 CLI 全局配置、认证或登录状态。</p>{error && <p role="alert">{error}</p>}</div>;
 }
 
 function AgentSettingsFields({ value, onChange, profiles, daily = false }: { value: AgentSettings; onChange: (settings: AgentSettings) => void; profiles: ModelProfile[]; daily?: boolean }) {
+  const antigravity = profiles.find(profile => profile.name === value.profile)?.engine === 'antigravity';
   return <div className="settings-fields">
-    <label>模型<select value={value.profile} onChange={event => onChange({ ...value, profile: event.target.value })}>
+    <label>模型<select value={value.profile} onChange={event => onChange({ ...value, profile: event.target.value, ...(profiles.find(profile => profile.name === event.target.value)?.engine === 'antigravity' ? { effort: 'default' } : {}) })}>
       {!profiles.some(profile => profile.name === value.profile) && <option value={value.profile}>{value.profile ? `${value.profile} · 未配置` : '请选择模型'}</option>}
-      {profiles.map(profile => <option key={profile.name} value={profile.name}>{profile.name}</option>)}
+      {profiles.map(profile => <option key={profile.name} value={profile.name}>{profile.name}{profile.engine === 'antigravity' ? ' · Antigravity' : ''}</option>)}
     </select></label>
-    <label>推理强度<select value={value.effort} onChange={event => onChange({ ...value, effort: event.target.value })}>{['default', 'low', 'medium', 'high', 'xhigh', 'max'].map(effort => <option key={effort} value={effort}>{effort === 'default' ? '默认强度' : effort}</option>)}</select></label>
+    <label>推理强度<select disabled={antigravity} value={antigravity ? 'default' : value.effort} onChange={event => onChange({ ...value, effort: event.target.value })}>{['default', 'low', 'medium', 'high', 'xhigh', 'max'].map(effort => <option key={effort} value={effort}>{effort === 'default' ? '默认强度' : effort}</option>)}</select></label>
     <label>权限<select disabled={daily} value={daily ? 'default' : value.permissionMode} onChange={event => onChange({ ...value, permissionMode: event.target.value as AgentSettings['permissionMode'] })}>
       <option value="default">{daily ? '纯问答 · 无工具访问' : '标准权限'}</option>
       {!daily && <><option value="plan">计划模式</option><option value="acceptEdits">自动编辑</option><option value="bypassPermissions">完全访问</option></>}
@@ -59,16 +61,26 @@ function AgentSettingsFields({ value, onChange, profiles, daily = false }: { val
 }
 
 function ProfileEditor({ profile, onSaved, onBack }: { profile: ModelProfile | null; onSaved: () => Promise<void>; onBack: () => void }) {
+  const [engine, setEngine] = useState<AgentEngine>(profile?.engine || 'claude');
+  const [connection, setConnection] = useState<GatewayConnection>(profile?.connection || 'genai');
+  const [checkResult, setCheckResult] = useState('');
   const [name, setName] = useState(profile?.name || '');
   const [rows, setRows] = useState<EnvDraft[]>(() => profile ? envDrafts(profile.environment) : ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'].map(key => ({ id: key, key, value: '', mode: 'set' })));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [confirmed, setConfirmed] = useState(false);
-  const providerChanged = Boolean(profile && addressChanged(rows, profile.environment));
+  const providerChanged = Boolean(profile && (engine === 'claude' ? addressChanged(rows, profile.environment) : rows.find(row => row.key === 'AGY_LLM_GATEWAY_URL')?.mode === 'set' || connection !== (profile.connection || 'genai')));
+  const check = async () => {
+    if (!profile) return;
+    setBusy(true); setCheckResult(''); setError('');
+    try { const result = await api.checkProfile(profile.name); setCheckResult(`${result.version} · ${result.message}${result.loadSession ? '' : '；此版本不支持原生续聊'}`); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setBusy(false); }
+  };
   const submit = async (event: FormEvent) => {
     event.preventDefault(); setBusy(true); setError('');
     try {
-      await api.saveProfile({ previousName: profile?.name, name, ...envChanges(rows, profile?.environment || []), confirmProviderChange: confirmed });
+      await api.saveProfile({ previousName: profile?.name, name, ...(engine === 'antigravity' ? { engine, connection } : {}), ...envChanges(rows, profile?.environment || []), confirmProviderChange: confirmed });
       await onSaved(); onBack();
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { setBusy(false); }
@@ -76,15 +88,25 @@ function ProfileEditor({ profile, onSaved, onBack }: { profile: ModelProfile | n
   return <form onSubmit={event => void submit(event)}>
     <button className="settings-back" type="button" disabled={busy} onClick={onBack}><ChevronLeft size={14} />返回模型列表</button>
     <h3>{profile ? '编辑模型' : '添加模型'}</h3>
-    <p className="settings-note">一个名称，一组环境变量。名称仅用于显示和选择，不会作为请求模型发送。修改名称会同步更新默认设置；会话不会绑定模型。</p>
+    <p className="settings-note">选择模型即选择对应 Agent。名称仅用于显示，不会作为请求模型发送。会话固定执行引擎，不固定模型；跨引擎需新建会话。</p>
     <fieldset disabled={busy}>
       <label>模型名称<input required maxLength={80} value={name} onChange={event => setName(event.target.value)} placeholder="例如：Kimi、DeepSeek、日常问答" /></label>
-      <EnvironmentEditor rows={rows} onChange={value => { setRows(value); setConfirmed(false); }} />
-      <p className="settings-note">ANTHROPIC_MODEL 可选，不会自动填写。不填时由 Claude CLI 的默认模型及你配置的模型映射决定；服务地址和显示名称本身不会指定模型。若网关要求明确的模型名，请按服务商要求添加对应变量。</p>
-      <p className="settings-note">环境变量仅传给运行进程，不修改 Claude CLI 配置。Auth Token 和 API Key 二选一；无认证网关可移除认证变量。</p>
+      <label>执行引擎<select value={engine} disabled={Boolean(profile)} onChange={event => { const next = event.target.value as AgentEngine; setEngine(next); setRows((next === 'antigravity' ? GATEWAY_FIELDS.map(([key]) => key) : ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN']).map(key => ({ id: key, key, value: '', mode: 'set' }))); setConfirmed(false); setCheckResult(''); }}><option value="claude">Claude Code</option><option value="antigravity">Antigravity · Gemini Agent</option></select></label>
+      {engine === 'claude' ? <><EnvironmentEditor rows={rows} onChange={value => { setRows(value); setConfirmed(false); }} />
+        <p className="settings-note">ANTHROPIC_MODEL 可选，不会自动填写。不填时由 Claude CLI 的默认模型及你配置的模型映射决定；服务地址和显示名称本身不会指定模型。若网关要求明确的模型名，请按服务商要求添加对应变量。</p>
+        <p className="settings-note">环境变量仅传给运行进程，不修改 Claude CLI 配置。Auth Token 和 API Key 二选一；无认证网关可移除认证变量。</p></> : <>
+        {GATEWAY_FIELDS.map(([key, label]) => { const row = rows.find(item => item.key === key); return <label key={key}>{label}<input type={key === 'AGY_LLM_GATEWAY_API_KEY' ? 'password' : 'text'} autoComplete="off" required={!row?.saved} value={row?.value || ''} placeholder={row?.saved && key !== 'AGY_LLM_GATEWAY_MODELS' ? '已保存，不回显；留空保留原值' : key === 'AGY_LLM_GATEWAY_URL' ? 'https://gateway.example.com/api/gateway' : key === 'AGY_LLM_GATEWAY_MODELS' ? 'ep-… 或网关实际模型 ID' : '输入网关密钥'} onChange={event => { const value = event.target.value; setRows(current => current.map(item => item.key === key ? { ...item, value, mode: !value && item.saved ? 'keep' : 'set' } : item)); setConfirmed(false); setCheckResult(''); }} /></label>; })}
+        <div className="gateway-conversion">
+          <label className="checkbox-label"><input type="checkbox" role="switch" aria-describedby="gateway-conversion-description" checked={connection === 'openai'} onChange={event => { setConnection(event.target.checked ? 'openai' : 'genai'); setConfirmed(false); setCheckResult(''); }} />启用内置 Gemini 转换</label>
+          <p className="settings-note" id="gateway-conversion-description">{connection === 'openai' ? '已开启 · 适用于 OpenAI 兼容网关。Antigravity 的 Gemini 请求由后台转换为 Chat Completions，随任务自动启动和关闭。' : '已关闭 · 直接连接 Gemini 原生网关。网关必须支持 generateContent / streamGenerateContent；只有 OpenAI 接口的网关需要开启转换。'}</p>
+        </div>
+        <p className="settings-note">开关仅影响此模型配置的后续任务，不影响运行中的任务、Claude、其他模型或系统代理，无需手工启动代理。项目中可使用 Agent 工具，日常中自动使用隔离的纯问答模式。当前仅支持默认推理强度。</p>
+        {profile && <><button type="button" className="button secondary" onClick={() => void check()}>检查已保存配置</button><p className="settings-note">检查 CLI、ACP 和模型选择，不发送模型提问。修改后请先保存；此检查不代表上游推理与工具调用已经联通。</p></>}
+      </>}
       {providerChanged && <label className="checkbox-label provider-warning"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />我知道修改服务地址可能将已有上下文发送给新的服务商</label>}
     </fieldset>
     {error && <div className="dialog-error" role="alert">{error}</div>}
+    {checkResult && <p className="settings-success" role="status">{checkResult}</p>}
     <div className="dialog-actions"><button className="button primary" disabled={busy || (providerChanged && !confirmed)}>{busy ? '保存中…' : '保存模型'}</button></div>
   </form>;
 }
@@ -108,7 +130,7 @@ function DefaultsEditor({ target, profiles, onSaved }: { target: string; profile
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); } finally { setBusy(false); }
   };
   return <form onSubmit={event => void submit(event)}>
-    <p className="settings-note">打开会话时使用这些默认值。输入区可临时切换模型、推理强度和项目会话访问权限，不写入会话配置；离开后重新进入或刷新页面恢复默认。日常会话始终无工具访问，运行中的任务不受影响。</p>
+    <p className="settings-note">新会话使用默认模型；已有会话记住上次选择，配置被删除后才回退到同引擎的默认模型。推理强度和临时访问权限在重新进入后恢复默认，不额外保存。日常会话始终无工具访问，运行中的任务不受影响。</p>
     {value && <fieldset disabled={busy}>
       <AgentSettingsFields value={value} onChange={settings => { setValue(settings); setSaved(false); setConfirmed(false); }} profiles={profiles} daily={target === 'daily'} />
       {fullNeedsConsent && <FullAccessWarning checked={confirmed} onChange={setConfirmed} />}
@@ -138,10 +160,10 @@ export function ConfigurationDialog({ initialTab = 'profiles', profiles, default
     <div className="settings-tabs" role="tablist" aria-label="设置分类">{tabs.map(([id, label]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setEditing(undefined); setDeleteName(null); setError(''); }}>{label}</button>)}</div>
     <div className="configuration-body">
       {tab === 'storage' ? <StorageSettings /> : tab === 'profiles' ? editing !== undefined ? <ProfileEditor profile={editing} onBack={() => setEditing(undefined)} onSaved={onSaved} /> : <>
-        <p className="settings-note">每个模型只配置名称和环境变量；在对话框选择名称即可切换。不会自动发现模型，也不会把名称当作请求参数。切换到不同服务后，继续对话会将已有上下文发送给所选服务。</p>
+        <p className="settings-note">模型配置决定执行引擎和连接方式；对话中仍只需选择模型。不会把显示名称当作模型 ID。切换服务后，继续对话会将已有上下文发送给所选服务；跨引擎需新建会话。</p>
         {profiles.length === 0 && <p className="settings-note">还没有模型配置。添加后即可开始聊天。</p>}
         {profiles.map(profile => <div className="connection-profile" key={profile.name}>
-          <div><strong>{profile.name}</strong><span>{profile.environment.length} 个环境变量</span></div>
+          <div><strong>{profile.name}</strong><span>{profile.engine === 'antigravity' ? `Antigravity · 内置转换${profile.connection === 'openai' ? '已开启' : '已关闭 · Gemini 原生'}` : `${profile.environment.length} 个环境变量`}</span></div>
           <button type="button" className="button secondary" onClick={() => setEditing(profile)}>编辑</button>
           <button type="button" className="icon-button" aria-label={`删除模型 ${profile.name}`} onClick={() => { setDeleteName(profile.name); setReplacement(''); setError(''); }}><Trash2 size={15} /></button>
         </div>)}

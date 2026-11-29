@@ -223,6 +223,8 @@
 .environment-editor > .button { margin-top: 4px; font-size: 12px; }
 .configuration-body .checkbox-label { display: flex; flex-direction: row; align-items: flex-start; gap: 8px; line-height: 1.65; }
 .checkbox-label input { accent-color: var(--accent); flex-shrink: 0; margin-top: 4px; }
+.gateway-conversion { border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin: 14px 0; }
+.gateway-conversion .settings-note { margin-bottom: 0; overflow-wrap: anywhere; }
 .full-access-warning, .provider-warning, .settings-confirm { padding: 12px; margin: 12px 0; border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent); background: color-mix(in srgb, var(--warning) 5%, var(--surface)); border-radius: 10px; font-size: 12px; line-height: 1.7; }
 .full-access-warning > p { margin: 8px 0; }
 .session-permission-dialog { max-height: calc(100dvh - 40px); overflow-y: auto; }

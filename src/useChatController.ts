@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { lastSeqForSubscription, selectSession, sessionReducer, type SessionAction, type SessionsViewState } from './sessionReducer';
 import { notifyAuthenticationRequired } from './auth-events';
+import { pruneSessionViews } from './sessionCache';
 import type { ChatSendInput, ClientCommand, ServerFrame, SessionSummary } from '../shared/types';
 
 type PendingSend = { sessionId: string; text: string; resolve: (accepted: boolean) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
@@ -20,11 +21,13 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
   const pending = useRef(new Map<string, PendingSend>());
   const unconfirmed = useRef(new Map<string, { sessionId: string; text: string }>());
   const loadTickets = useRef(new Map<string, number>());
+  const nextLoadTicket = useRef(0);
   const eventQueue = useRef<ServerFrame[]>([]);
   sessionIdRef.current = sessionId;
 
   const apply = useCallback((action: SessionAction) => {
-    stateRef.current = sessionReducer(stateRef.current, action);
+    stateRef.current = pruneSessionViews(sessionReducer(stateRef.current, action), sessionIdRef.current);
+    for (const id of loadTickets.current.keys()) if (!stateRef.current[id]) loadTickets.current.delete(id);
     setState(stateRef.current);
   }, []);
 
@@ -79,7 +82,7 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
   }, []);
 
   const loadSession = useCallback(async (id: string) => {
-    const ticket = (loadTickets.current.get(id) || 0) + 1;
+    const ticket = ++nextLoadTicket.current;
     loadTickets.current.set(id, ticket);
     apply({ type: 'loading', sessionId: id });
     try {
@@ -105,15 +108,14 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
         if (frame.type === 'event') {
           apply({ type: 'event', event: frame.event, replay: frame.replay });
           if (frame.event.type === 'run.started') confirmSend(frame.event.payload.requestId, frame.event.sessionId);
-          if (frame.event.type === 'run.finished' && !frame.replay) void api.allSessions().then(result => {
-            const updated = result.sessions.find(session => session.id === frame.event.sessionId);
-            if (!disposed && updated) onSessionUpdated(updated);
+          if (frame.event.type === 'run.finished' && !frame.replay) void api.runStatus(frame.event.sessionId).then(result => {
+            if (!disposed) onSessionUpdated(result.session);
           }).catch(() => undefined);
         } else if (frame.type === 'subscription.current') {
           apply({ type: 'subscription', sessionId: frame.sessionId, run: frame.run });
           confirmSend(frame.run?.requestId, frame.sessionId);
         }
-        else if (frame.type === 'subscription.reset') void loadSession(frame.sessionId);
+        else if (frame.type === 'subscription.reset' && frame.sessionId === sessionIdRef.current) void loadSession(frame.sessionId);
         else if (frame.type === 'chat.accepted' || frame.type === 'error') {
           const request = frame.requestId ? pending.current.get(frame.requestId) : undefined;
           if (frame.type === 'chat.accepted') {
@@ -138,7 +140,7 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
         const activeId = sessionIdRef.current;
         if (activeId) void loadSession(activeId);
         for (const [id, view] of Object.entries(stateRef.current)) {
-          if (id !== activeId && view.loaded) sendCommand({ type: 'chat.subscribe', sessionId: id, lastSeq: lastSeqForSubscription(view) });
+          if (id !== activeId && (view.loaded || view.running || view.permissions.length)) sendCommand({ type: 'chat.subscribe', sessionId: id, lastSeq: lastSeqForSubscription(view) });
         }
         void api.runs().then(result => {
           if (!disposed) for (const run of result.runs) sendCommand({ type: 'chat.subscribe', sessionId: run.sessionId, lastSeq: 0 });
@@ -176,8 +178,15 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
 
   useEffect(() => { if (sessionId) void loadSession(sessionId); }, [sessionId, loadSession]);
 
+  const retainSessions = useCallback((ids: Set<string>) => {
+    const next = pruneSessionViews(stateRef.current, sessionIdRef.current, ids);
+    if (next !== stateRef.current) { stateRef.current = next; setState(next); }
+    for (const id of loadTickets.current.keys()) if (!ids.has(id)) loadTickets.current.delete(id);
+  }, []);
+
   const sendChat = useCallback(async (input: ChatSendInput) => {
     if (selectSession(stateRef.current, input.sessionId).running || [...pending.current.values()].some(request => request.sessionId === input.sessionId)) throw new Error('当前会话已有任务正在提交或运行');
+    if (selectSession(stateRef.current, input.sessionId).hasNewer) await loadSession(input.sessionId);
     const requestId = crypto.randomUUID();
     setSendingIds(current => new Set([...current, input.sessionId]));
     try {
@@ -194,7 +203,7 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
       pending.current.delete(requestId);
       setSendingIds(current => { const next = new Set(current); next.delete(input.sessionId); return next; });
     }
-  }, [sendCommand, reconcileSend]);
+  }, [sendCommand, reconcileSend, loadSession]);
 
   const commandSafely = useCallback((command: ClientCommand) => {
     try { sendCommand(command); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
@@ -219,5 +228,5 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
     }
   }, [apply]);
 
-  return { state, view: selectSession(state, sessionId), connected, error, sendingIds, sendChat, abort, respondPermission, reload: loadSession, loadOlder, clearError: () => setError(''), sendNotice: sessionId ? sendNotices[sessionId] : undefined, checkingSend: Boolean(sessionId && checkingIds.has(sessionId)), checkSendStatus: () => { const notice = sessionId ? sendNotices[sessionId] : undefined; if (notice) void reconcileSend(notice.requestId); } };
+  return { state, view: selectSession(state, sessionId), connected, error, sendingIds, sendChat, abort, respondPermission, reload: loadSession, loadOlder, retainSessions, clearError: () => setError(''), sendNotice: sessionId ? sendNotices[sessionId] : undefined, checkingSend: Boolean(sessionId && checkingIds.has(sessionId)), checkSendStatus: () => { const notice = sessionId ? sendNotices[sessionId] : undefined; if (notice) void reconcileSend(notice.requestId); } };
 }

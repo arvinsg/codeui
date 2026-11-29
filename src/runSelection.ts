@@ -9,5 +9,6 @@ export function activeRunSelection(selection: ComposerSelection, sessionId: stri
 
 export function composerSettings(session: SessionSummary, selection: ComposerSelection, profiles: ModelProfile[]) {
   const current = activeRunSelection(selection, session.id, profiles);
-  return { profile: current.profile ?? session.profile, effort: current.effort ?? session.effort, permissionMode: session.scope === 'daily' ? 'default' as const : current.permissionMode ?? session.permissionMode };
+  const profile = current.profile ?? session.profile;
+  return { profile, effort: profiles.find(entry => entry.name === profile)?.engine === 'antigravity' ? 'default' : current.effort ?? session.effort, permissionMode: session.scope === 'daily' ? 'default' as const : current.permissionMode ?? session.permissionMode };
 }
