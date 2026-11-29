@@ -79,6 +79,45 @@ describe('named environment profiles', () => {
     expect(fs.readFileSync(file)).toEqual(before);
   });
 
+  it('restores each project session permission across restarts without changing defaults or ordering', () => {
+    const { file, configuration } = setup();
+    const stateFile = path.join(path.dirname(file), 'permissions-state.json');
+    const store = new AppStore(stateFile);
+    const project = store.importProject(path.dirname(file));
+    const session = store.createSession(project.id);
+    const other = store.createSession(project.id);
+    const configBefore = fs.readFileSync(file, 'utf8');
+    store.updateSession(session.id, { lastPermissionMode: 'bypassPermissions' });
+    const reopened = new AppStore(stateFile);
+    const restored = reopened.getSession(session.id)!;
+    expect(restored.updatedAt).toBe(session.updatedAt);
+    expect(configuration.summary(restored)).toMatchObject({ lastPermissionMode: 'bypassPermissions', permissionMode: 'bypassPermissions', defaultPermissionMode: 'default' });
+    expect(configuration.resolve(restored, { permissionMode: 'bypassPermissions' }).permissionMode).toBe('bypassPermissions');
+    expect(configuration.resolve(reopened.getSession(other.id)!).permissionMode).toBe('default');
+    expect(configuration.resolve(restored, { permissionMode: null }).permissionMode).toBe('default');
+    expect(fs.readFileSync(file, 'utf8')).toBe(configBefore);
+    const cleared = reopened.updateSession(session.id, { lastPermissionMode: null });
+    expect(cleared).not.toHaveProperty('lastPermissionMode');
+    expect(cleared.updatedAt).toBe(session.updatedAt);
+    expect(configuration.resolve(cleared).permissionMode).toBe('default');
+    expect(() => configuration.resolve(cleared, { permissionMode: 'bypassPermissions' })).toThrow('明确确认');
+    reopened.deleteSession(session.id);
+    expect(fs.readFileSync(stateFile, 'utf8')).not.toContain('lastPermissionMode');
+  });
+
+  it('keeps a saved downgrade when defaults allow full access and never remembers daily permissions', () => {
+    const { configuration, store, session } = setup();
+    configuration.saveDefaults('global', { ...configuration.defaults('global'), permissionMode: 'bypassPermissions', confirmFullAccess: true });
+    const restricted = store.updateSession(session.id, { lastPermissionMode: 'plan' });
+    expect(configuration.summary(restricted)).toMatchObject({ permissionMode: 'plan', defaultPermissionMode: 'bypassPermissions' });
+    expect(configuration.resolve(restricted, { permissionMode: null }).permissionMode).toBe('bypassPermissions');
+    expect(() => configuration.resolve(restricted, { permissionMode: 'bypassPermissions' })).toThrow('明确确认');
+    const daily = store.createSession(null);
+    expect(() => store.updateSession(daily.id, { lastPermissionMode: 'bypassPermissions' })).toThrow('权限');
+    expect(configuration.resolve(daily, { permissionMode: null }).permissionMode).toBe('default');
+    expect(store.getSession(daily.id)).not.toHaveProperty('lastPermissionMode');
+  });
+
   it('allows a temporary downgrade from full access and never grants tools to daily chat', () => {
     const { configuration, store, session } = setup();
     configuration.saveDefaults('global', { ...configuration.defaults('global'), permissionMode: 'bypassPermissions', confirmFullAccess: true });

@@ -45,7 +45,7 @@ export class AgentRuntime {
     const run = this.runs.start(session.id, input.requestId);
     try {
       this.store.bindEngine(session.id, settings.engine);
-      this.store.updateSession(session.id, { title: session.title === '新会话' ? (input.title || text).replace(/\s+/g, ' ').slice(0, 72) : undefined, lastProfile: settings.profile });
+      this.store.updateSession(session.id, { title: session.title === '新会话' ? (input.title || text).replace(/\s+/g, ' ').slice(0, 72) : undefined, lastProfile: settings.profile, ...(session.scope !== 'daily' && input.permissionMode !== undefined ? { lastPermissionMode: input.permissionMode } : {}) });
     } catch (error) {
       this.runs.finish(run, false, '无法保存会话信息');
       throw error;

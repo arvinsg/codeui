@@ -252,10 +252,14 @@ app.patch('/api/sessions/:sessionId', (req, res, next) => {
   try {
     const current = store.getSession(req.params.sessionId);
     if (!current) { res.status(404).json({ error: '会话不存在或所在项目已移除' }); return; }
-    const preferences = sessionPreferences(req.body);
+    const { confirmFullAccess, ...preferences } = sessionPreferences(req.body);
     if (preferences.lastProfile !== undefined) {
       configuration.prepare(preferences.lastProfile);
       configuration.resolve(current, { profile: preferences.lastProfile });
+    }
+    if (preferences.lastPermissionMode !== undefined && preferences.lastPermissionMode !== null) {
+      if (current.scope === 'daily') throw new Error('日常会话仅支持无工具问答');
+      configuration.resolve(current, { permissionMode: preferences.lastPermissionMode, confirmFullAccess });
     }
     const session = store.updateSession(req.params.sessionId, preferences);
     res.json({ session: toSessionSummary(session) });

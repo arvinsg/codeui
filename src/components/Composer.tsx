@@ -22,7 +22,7 @@ export function Composer({ value, onChange, profiles, profile, effort, permissio
   profiles: ModelProfile[];
   profile: string;
   effort: string;
-  permissionMode?: PermissionMode;
+  permissionMode?: PermissionMode | null;
   defaultPermissionMode: PermissionMode;
   onProfileChange: (value: string) => void;
   onEffortChange: (value: string) => void;

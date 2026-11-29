@@ -154,6 +154,33 @@ describe('HTTP and WebSocket boundaries', () => {
     expect(await fetch(origin + '/api/storage').then(response => response.json())).toMatchObject({ configurationPath: path.join(directory, 'config.json'), statePath: path.join(directory, 'state.json'), agentDirectory: path.join(directory, 'agents') });
   });
 
+  it('remembers confirmed session permissions, isolates other sessions and clears the override on request', async () => {
+    const headers = { 'Content-Type': 'application/json' };
+    const projectPath = path.join(directory, 'permission-memory-project');
+    await mkdir(projectPath);
+    const { project } = await fetch(origin + '/api/projects', { method: 'POST', headers, body: JSON.stringify({ path: projectPath }) }).then(response => response.json()) as { project: Project };
+    const { settings } = await fetch(origin + '/api/settings/' + project.id).then(response => response.json()) as { settings: SettingsView };
+    expect((await fetch(origin + '/api/settings/' + project.id, { method: 'PATCH', headers, body: JSON.stringify({ ...settings, permissionMode: 'default' }) })).status).toBe(200);
+    const create = () => fetch(origin + `/api/projects/${project.id}/sessions`, { method: 'POST', headers, body: '{}' }).then(response => response.json()) as Promise<{ session: SessionSummary }>;
+    const { session } = await create();
+    const { session: other } = await create();
+    const patch = (input: unknown) => fetch(origin + `/api/sessions/${session.id}`, { method: 'PATCH', headers, body: JSON.stringify(input) });
+    const configBefore = await readFile(path.join(directory, 'config.json'), 'utf8');
+    expect((await patch({ lastPermissionMode: 'bypassPermissions' })).status).toBe(400);
+    const remembered = await patch({ lastPermissionMode: 'bypassPermissions', confirmFullAccess: true }).then(response => response.json()) as { session: SessionSummary };
+    expect(remembered.session).toMatchObject({ lastPermissionMode: 'bypassPermissions', permissionMode: 'bypassPermissions', defaultPermissionMode: 'default', updatedAt: session.updatedAt });
+    expect((await patch({ lastPermissionMode: 'bypassPermissions' })).status).toBe(200);
+    const listed = await fetch(origin + '/api/sessions').then(response => response.json()) as { sessions: SessionSummary[] };
+    expect(listed.sessions.find(item => item.id === session.id)?.permissionMode).toBe('bypassPermissions');
+    expect(listed.sessions.find(item => item.id === other.id)?.permissionMode).toBe('default');
+    expect(await readFile(path.join(directory, 'config.json'), 'utf8')).toBe(configBefore);
+    expect(await readFile(path.join(directory, 'state.json'), 'utf8')).not.toContain('confirmFullAccess');
+    const inherited = await patch({ lastPermissionMode: null }).then(response => response.json()) as { session: SessionSummary };
+    expect(inherited.session).toMatchObject({ permissionMode: 'default', updatedAt: session.updatedAt });
+    expect(inherited.session).not.toHaveProperty('lastPermissionMode');
+    expect((await patch({ lastPermissionMode: 'bypassPermissions' })).status).toBe(400);
+  });
+
   it('creates daily sessions without fake projects and rejects permission escalation over HTTP and WebSocket', async () => {
     const headers = { 'Content-Type': 'application/json' };
     const before = await fetch(`${origin}/api/projects`).then(response => response.json());
@@ -165,6 +192,7 @@ describe('HTTP and WebSocket boundaries', () => {
     expect(session.projectPath).toBeUndefined();
     expect(await fetch(`${origin}/api/projects`).then(response => response.json())).toEqual(before);
     expect((await fetch(`${origin}/api/sessions/${session.id}`, { method: 'PATCH', headers, body: '{"permissionMode":"bypassPermissions","confirmFullAccess":true}' })).status).toBe(400);
+    expect((await fetch(`${origin}/api/sessions/${session.id}`, { method: 'PATCH', headers, body: '{"lastPermissionMode":"bypassPermissions","confirmFullAccess":true}' })).status).toBe(400);
     const socket = new WebSocket(origin.replace('http:', 'ws:') + '/ws', { origin });
     const frames: ServerFrame[] = [];
     socket.on('message', data => frames.push(JSON.parse(String(data)) as ServerFrame));
@@ -190,7 +218,7 @@ describe('HTTP and WebSocket boundaries', () => {
     const { project } = await imported.json() as { project: { id: string } };
     const invalid = await fetch(`${origin}/api/projects/${project.id}/sessions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ permissionMode: 'bypassPermissions' }) });
     expect(invalid.status).toBe(400);
-    expect(await invalid.json()).toEqual({ error: '会话只保存标题、置顶和上次选择的模型；推理强度和临时权限不写入会话配置' });
+    expect(await invalid.json()).toEqual({ error: '会话只保存标题、置顶和上次选择的模型与权限；推理强度不写入会话配置' });
   });
 
   it('rejects WebSocket handshakes from unrelated websites', async () => {

@@ -164,7 +164,7 @@ describe('Claude runtime lifecycle', () => {
     expect(await options.canUseTool!('Bash', { command: 'pwd' }, { signal: new AbortController().signal, toolUseID: 'blocked-tool' })).toMatchObject({ behavior: 'deny' });
   });
 
-  it('requires consent for temporary full access and still asks business questions', async () => {
+  it('remembers confirmed full access, still asks business questions, and can return to inherited permissions', async () => {
     const { runtime, configuration, input, runs, store } = setup();
     expect(() => runtime.execute({ ...input, permissionMode: 'bypassPermissions' })).toThrow('明确确认');
     expect(query).not.toHaveBeenCalled();
@@ -189,7 +189,17 @@ describe('Claude runtime lifecycle', () => {
     vi.mocked(query).mockImplementation(() => (async function* () {})() as ReturnType<typeof query>);
     runtime.execute(input);
     await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
-    expect(vi.mocked(query).mock.calls[1][0].options).toMatchObject({ resume: input.sessionId, permissionMode: 'plan', allowDangerouslySkipPermissions: false });
+    expect(vi.mocked(query).mock.calls[1][0].options).toMatchObject({ resume: input.sessionId, permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true });
+    expect(store.getSession(input.sessionId)?.lastPermissionMode).toBe('bypassPermissions');
+    runtime.execute({ ...input, permissionMode: 'default' });
+    await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
+    expect(vi.mocked(query).mock.calls[2][0].options).toMatchObject({ permissionMode: 'default', allowDangerouslySkipPermissions: false });
+    expect(store.getSession(input.sessionId)?.lastPermissionMode).toBe('default');
+    expect(() => runtime.execute({ ...input, permissionMode: 'bypassPermissions' })).toThrow('明确确认');
+    runtime.execute({ ...input, permissionMode: null });
+    await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
+    expect(vi.mocked(query).mock.calls[3][0].options).toMatchObject({ permissionMode: 'plan', allowDangerouslySkipPermissions: false });
+    expect(store.getSession(input.sessionId)).not.toHaveProperty('lastPermissionMode');
     expect(store.getSession(input.sessionId)).not.toHaveProperty('permissionMode');
   });
   it('reserves and identifies a request before starting the SDK and can stop before startup', async () => {

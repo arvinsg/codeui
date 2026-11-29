@@ -36,6 +36,13 @@ describe('local request validation', () => {
     expect(() => parseCommand({ ...input, effort: 'invalid' })).toThrow('推理强度');
     expect(() => sessionPreferences({ connectionId: 'old' })).toThrow('会话只保存');
   });
+  it('accepts remembered permissions and explicit inheritance without trusting malformed confirmation', () => {
+    expect(sessionPreferences({ lastPermissionMode: 'bypassPermissions', confirmFullAccess: true })).toEqual({ lastPermissionMode: 'bypassPermissions', confirmFullAccess: true });
+    expect(sessionPreferences({ lastPermissionMode: null })).toEqual({ lastPermissionMode: null });
+    expect(parseCommand({ type: 'chat.send', sessionId: 'session', requestId: 'request', text: 'hello', permissionMode: null })).toMatchObject({ permissionMode: null });
+    for (const lastPermissionMode of ['invalid', true, 1, {}, []]) expect(() => sessionPreferences({ lastPermissionMode })).toThrow('权限模式');
+    for (const confirmFullAccess of ['true', 1, null]) expect(() => sessionPreferences({ lastPermissionMode: 'bypassPermissions', confirmFullAccess })).toThrow('布尔值');
+  });
   it.each([null, [], 'text', { type: 'chat.send', sessionId: 'test', text: 42 }, { type: 'chat.subscribe', sessionId: 'test', lastSeq: -1 }, { type: 'permission.respond', sessionId: 'test', requestId: 'id', allow: 'false' }])('rejects malformed commands: %j', value => {
     expect(() => parseCommand(value)).toThrow();
   });

@@ -24,6 +24,7 @@ afterEach(() => { vi.restoreAllMocks(); Object.assign(config, original); fs.rmSy
 function transcript(id: string, daily = false) {
   const project = store.importProject(directory);
   const session = store.createSession(daily ? null : project.id, { lastProfile: '记住的模型' }, id);
+  if (!daily) store.updateSession(id, { lastPermissionMode: 'bypassPermissions' });
   const file = path.join(config.claudeConfigDir, 'projects', id, `${id}.jsonl`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ sessionId: id, cwd: session.projectPath, type: 'user', uuid: `${id}-user`, timestamp: session.updatedAt, message: { role: 'user', content: '你好' } }) + '\n');
@@ -32,7 +33,7 @@ function transcript(id: string, daily = false) {
 }
 
 describe('non-destructive storage reconciliation', () => {
-  it('removes missing Claude records and model memory, without adding deletion tombstones or removing projects', async () => {
+  it('removes missing Claude records with model and permission memory, without adding deletion tombstones or removing projects', async () => {
     const { file, project } = transcript('removed');
     const daily = transcript('daily-removed', true);
     const kept = transcript('kept');
@@ -42,6 +43,7 @@ describe('non-destructive storage reconciliation', () => {
     expect(store.getSession('removed')).toBeNull();
     expect(store.getSession('daily-removed')).toBeNull();
     expect(store.getSession('kept')?.lastProfile).toBe('记住的模型');
+    expect(store.getSession('kept')?.lastPermissionMode).toBe('bypassPermissions');
     expect(store.listDeletedSessionIds().size).toBe(0);
     expect(store.getProject(project.id)).not.toBeNull();
     expect(fs.existsSync(kept.file)).toBe(true);

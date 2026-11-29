@@ -25,4 +25,12 @@ describe('transient composer selection', () => {
     expect(activeRunSelection({ ...selection, permissionMode: 'default' }, session.id, profiles).confirmFullAccess).toBeUndefined();
     expect(composerSettings({ ...session, scope: 'daily', projectId: null }, selection, profiles).permissionMode).toBe('default');
   });
+  it('restores remembered permissions and can explicitly clear them without carrying consent between sessions', () => {
+    const remembered: SessionSummary = { ...session, permissionMode: 'bypassPermissions', lastPermissionMode: 'bypassPermissions', defaultPermissionMode: 'plan' };
+    expect(composerSettings(remembered, { sessionId: 'other' }, profiles).permissionMode).toBe('bypassPermissions');
+    const inherit = { sessionId: session.id, permissionMode: null, confirmFullAccess: true };
+    expect(composerSettings(remembered, inherit, profiles).permissionMode).toBe('plan');
+    expect(activeRunSelection(inherit, session.id, profiles)).toMatchObject({ permissionMode: null, confirmFullAccess: undefined });
+    expect(composerSettings({ ...remembered, scope: 'daily' }, inherit, profiles).permissionMode).toBe('default');
+  });
 });

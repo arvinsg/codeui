@@ -12,7 +12,7 @@ async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?
     if (!profiles.some(profile => profile.name === value.profile)) value.profile = defaults.global.profile;
     return value;
   };
-  const summary = (item: SessionSummary): SessionSummary => ({ ...item, projectName: projects.find(project => project.id === item.projectId)?.name || '日常会话', ...settings(item.projectId || 'daily'), ...(profiles.some(profile => profile.name === item.lastProfile) ? { profile: item.lastProfile! } : {}), ...(profiles.length ? {} : { configurationError: '请先在左下角设置中添加并选择模型' }) });
+  const summary = (item: SessionSummary): SessionSummary => ({ ...item, projectName: projects.find(project => project.id === item.projectId)?.name || '日常会话', ...settings(item.projectId || 'daily'), defaultPermissionMode: settings(item.projectId || 'daily').permissionMode, ...(item.projectId && item.lastPermissionMode ? { permissionMode: item.lastPermissionMode } : {}), ...(profiles.some(profile => profile.name === item.lastProfile) ? { profile: item.lastProfile! } : {}), ...(profiles.length ? {} : { configurationError: '请先在左下角设置中添加并选择模型' }) });
   const sessions = [session('new', 'alpha', '新会话'), session('review', 'alpha', '梳理会话与流式消息流程'), session('other', 'beta', '组件库的可访问性检查')];
   if (options.manySessions) sessions.push(...Array.from({ length: 10 }, (_, index) => ({ ...session(`older-${index + 1}`, 'alpha', `历史任务 ${index + 1}`), updatedAt: `2026-11-${String(20 - index).padStart(2, '0')}T07:00:00Z` })));
   const archived = new Set<string>();
@@ -118,8 +118,9 @@ async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?
     } else if (request.method() === 'PATCH') {
       if (options.rejectPreferences) { await route.fulfill({ status: 503, json: { error: '保存偏好暂时失败' } }); return; }
       const target = sessions.find(item => item.id === pathname.split('/')[3])!;
-      const input = request.postDataJSON();
+      const { confirmFullAccess: _confirmFullAccess, ...input } = request.postDataJSON();
       Object.assign(target, input);
+      if (input.lastPermissionMode === null) delete target.lastPermissionMode;
       if (input.title || input.pinned) target.isEmpty = false;
       body = { session: summary(target) };
     }
@@ -138,6 +139,8 @@ async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?
         if (options.unknownSend) return;
         const target = sessions.find(item => item.id === command.sessionId)!;
         Object.assign(target, { title: command.title || target.title, isEmpty: false, lastProfile: command.profile || summary(target).profile });
+        if (command.permissionMode === null) delete target.lastPermissionMode;
+        else if (target.projectId && command.permissionMode !== undefined) target.lastPermissionMode = command.permissionMode;
         const runId = `run-${command.requestId}`;
         const user: DisplayMessage = { id: runId, sessionId: target.id, role: 'user', createdAt: '', blocks: [{ id: `${runId}:0`, kind: 'text', text: command.text }] };
         runs.set(target.id, { runId, requestId: command.requestId, isRunning: true, lastSeq: 2, messages: [user], permissions: [] });
@@ -749,7 +752,7 @@ test('first send creates once and carries temporary model, effort and permission
   expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(1);
   expect(fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ sessionId: 'created-3', profile: 'gateway-model', effort: 'high', permissionMode: 'plan', text: '第一条真正发送的消息' });
   await expect(page.getByRole('button', { name: '模型与推理强度' })).toHaveText('gateway-model · High');
-  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('计划模式 · 临时');
+  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('计划模式');
   await page.getByRole('button', { name: '停止任务' }).click();
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
@@ -915,37 +918,39 @@ test('project permission defaults require confirmation without a persisted curre
   expect(fixture.defaults.global.permissionMode).toBe('default');
 });
 
-test('temporary session permissions survive turns but not switching or reload, and never write preferences', async ({ page }) => {
+test('session permissions survive turns, switching and reload without changing project defaults', async ({ page }) => {
   const fixture = await workspace(page);
   const mutations: string[] = [];
   page.on('request', request => { if (['PATCH', 'POST', 'DELETE'].includes(request.method())) mutations.push(request.url()); });
   const defaultsBefore = JSON.stringify(fixture.defaults);
   await page.getByRole('button', { name: '会话访问权限' }).click();
   await page.getByRole('menuitemradio', { name: /^计划模式 / }).click();
-  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('计划模式 · 临时');
+  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('计划模式');
   for (const text of ['临时权限检查', '保持临时权限']) {
     await page.getByRole('combobox', { name: '消息输入' }).fill(text);
     await page.getByRole('button', { name: '发送消息' }).click();
     await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
-    expect(fixture.commands.filter(command => command.type === 'chat.send').at(-1)).toMatchObject({ permissionMode: 'plan' });
+    expect(fixture.sessions.find(session => session.id === 'new')?.lastPermissionMode).toBe('plan');
     await page.getByRole('button', { name: '停止任务' }).click();
     await expect(page.getByRole('button', { name: '发送消息' })).toBeVisible();
   }
   await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
   await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('标准权限');
   await page.getByRole('button', { name: '临时权限检查', exact: true }).click();
-  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('标准权限');
+  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('计划模式');
   await page.getByRole('button', { name: '会话访问权限' }).click();
   await page.getByRole('menuitemradio', { name: /^自动编辑 / }).click();
+  await expect.poll(() => fixture.sessions.find(session => session.id === 'new')?.lastPermissionMode).toBe('acceptEdits');
   await page.reload();
-  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('标准权限');
-  expect(mutations).toEqual([]);
+  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('自动编辑');
+  expect(mutations).toHaveLength(2);
+  expect(mutations.every(url => url.endsWith('/api/sessions/new'))).toBe(true);
   expect(JSON.stringify(fixture.defaults)).toBe(defaultsBefore);
   expect(fixture.sessions.every(session => session.permissionMode === 'default')).toBe(true);
   expect(fixture.errors).toEqual([]);
 });
 
-test('temporary full access needs consent, cancellation is safe and later turns do not re-prompt', async ({ page }, testInfo) => {
+test('full access requires consent and restores after switching or reload without re-prompting', async ({ page }, testInfo) => {
   const fixture = await workspace(page);
   await page.getByRole('combobox', { name: '消息输入' }).fill('保留权限草稿');
   await page.getByRole('button', { name: '会话访问权限' }).click();
@@ -956,19 +961,27 @@ test('temporary full access needs consent, cancellation is safe and later turns 
   await expect(page.getByRole('combobox', { name: '消息输入' })).toHaveValue('保留权限草稿');
   await page.getByRole('button', { name: '会话访问权限' }).click();
   await page.getByRole('menuitemradio', { name: /^完全访问 / }).click();
-  await page.getByRole('checkbox', { name: '我理解风险，并允许当前打开的会话临时使用完全访问' }).check();
+  await page.getByRole('checkbox', { name: '我理解风险，并允许此会话使用完全访问，直到我修改权限' }).check();
   await page.screenshot({ path: testInfo.outputPath('temporary-full-access.png'), fullPage: true });
   await page.getByRole('button', { name: '开启完全访问', exact: true }).click();
-  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('完全访问 · 临时');
+  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('完全访问');
+  await expect.poll(() => fixture.sessions.find(session => session.id === 'new')?.lastPermissionMode).toBe('bypassPermissions');
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('标准权限');
+  await page.getByRole('button', { name: '新会话', exact: true }).click();
+  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('完全访问');
+  await page.reload();
+  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('完全访问');
   await expect(page.getByText('完全访问已开启', { exact: false })).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath('full-access-without-banner.png'), fullPage: true });
   for (const text of ['确认后的临时完全访问', '连续一轮无需再次确认']) {
     await page.getByRole('combobox', { name: '消息输入' }).fill(text);
     await page.getByRole('button', { name: '发送消息' }).click();
     await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
-    expect(fixture.commands.filter(command => command.type === 'chat.send').at(-1)).toMatchObject({ permissionMode: 'bypassPermissions', confirmFullAccess: true });
+    expect(fixture.sessions.find(session => session.id === 'new')?.lastPermissionMode).toBe('bypassPermissions');
+    expect(fixture.commands.filter(command => command.type === 'chat.send').at(-1)).not.toHaveProperty('confirmFullAccess');
     await expect(page.getByRole('dialog')).toHaveCount(0);
-    await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('完全访问 · 临时');
+    await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('完全访问');
     await expect(page.getByText('完全访问已开启', { exact: false })).toHaveCount(0);
     await page.getByRole('button', { name: '停止任务' }).click();
     await expect(page.getByRole('button', { name: '发送消息' })).toBeVisible();
@@ -979,7 +992,7 @@ test('temporary full access needs consent, cancellation is safe and later turns 
   await page.getByRole('combobox', { name: '消息输入' }).fill('下一轮限制权限');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
-  expect(fixture.commands.filter(command => command.type === 'chat.send').at(-1)).toMatchObject({ permissionMode: 'default' });
+  expect(fixture.sessions.find(session => session.id === 'new')?.lastPermissionMode).toBe('default');
   expect(fixture.commands.filter(command => command.type === 'chat.send').at(-1)).not.toHaveProperty('confirmFullAccess');
   expect(fixture.defaults.global.permissionMode).toBe('default');
 });
@@ -994,7 +1007,7 @@ test('explicit lower permissions override full-access defaults and can return to
   await page.getByRole('combobox', { name: '消息输入' }).fill('显式降低权限');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
-  expect(fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ permissionMode: 'default' });
+  expect(fixture.sessions.find(session => session.id === 'new')?.lastPermissionMode).toBe('default');
   await page.getByRole('button', { name: '停止任务' }).click();
   await page.getByRole('button', { name: '会话访问权限' }).click();
   await page.getByRole('menuitemradio', { name: /^跟随项目默认 / }).click();
@@ -1014,7 +1027,22 @@ test('explicit lower permissions override full-access defaults and can return to
   expect(fixture.commands.filter(command => command.type === 'chat.send').at(-1)).not.toHaveProperty('permissionMode');
 });
 
-test('changing temporary permissions during a run preserves its pending approvals and affects only the next send', async ({ page }) => {
+test('failed permission persistence is visible and does not silently restore full access on send', async ({ page }) => {
+  const fixture = await workspace(page, { rejectPreferences: true });
+  fixture.defaults.global.permissionMode = 'bypassPermissions';
+  await page.reload();
+  await page.getByRole('button', { name: '会话访问权限' }).click();
+  await page.getByRole('menuitemradio', { name: /^标准权限 / }).click();
+  await expect(page.getByRole('alert')).toContainText('权限选择未保存');
+  await expect(page.getByRole('button', { name: '会话访问权限' })).toHaveText('标准权限');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('保存失败时仍按显式限制执行');
+  await page.getByRole('button', { name: '发送消息' }).click();
+  await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
+  expect(fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ permissionMode: 'default' });
+  expect(fixture.defaults.global.permissionMode).toBe('bypassPermissions');
+});
+
+test('changing remembered permissions during a run preserves its pending approvals and affects only the next send', async ({ page }) => {
   const fixture = await workspace(page, { activeRun: true });
   await page.getByRole('button', { name: '会话访问权限' }).click();
   await page.getByRole('menuitemradio', { name: /^计划模式 / }).click();
@@ -1027,7 +1055,7 @@ test('changing temporary permissions during a run preserves its pending approval
   await page.getByRole('combobox', { name: '消息输入' }).fill('下一轮采用计划模式');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
-  expect(fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ permissionMode: 'plan' });
+  expect(fixture.sessions.find(session => session.id === 'new')?.lastPermissionMode).toBe('plan');
 });
 
 test('permission menu and full-access confirmation fit small screens and keep model selection separate', async ({ page }, testInfo) => {
@@ -1044,7 +1072,7 @@ test('permission menu and full-access confirmation fit small screens and keep mo
   await expect(page.getByRole('menu', { name: '会话访问权限' })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('permissions-mobile.png'), fullPage: true });
   await page.getByRole('menuitemradio', { name: /^完全访问 / }).click();
-  await page.getByRole('checkbox', { name: '我理解风险，并允许当前打开的会话临时使用完全访问' }).check();
+  await page.getByRole('checkbox', { name: '我理解风险，并允许此会话使用完全访问，直到我修改权限' }).check();
   await page.getByRole('button', { name: '开启完全访问', exact: true }).scrollIntoViewIfNeeded();
   await page.screenshot({ path: testInfo.outputPath('permission-confirmation-mobile.png'), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);

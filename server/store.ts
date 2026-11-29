@@ -33,6 +33,7 @@ function validateState(value: unknown): asserts value is AppState {
     sessionIds.add(session.id);
     if (session.engine !== undefined && !['claude', 'antigravity'].includes(session.engine)) throw new Error('会话执行引擎无效');
     if (session.lastProfile !== undefined && (typeof session.lastProfile !== 'string' || !session.lastProfile.trim() || session.lastProfile.length > 80)) throw new Error('会话模型名称无效');
+    if (session.lastPermissionMode !== undefined && (session.scope === 'daily' || !['default', 'acceptEdits', 'plan', 'bypassPermissions'].includes(session.lastPermissionMode))) throw new Error('会话权限无效');
     if (session.cliSessionId !== undefined && (session.engine !== 'antigravity' || typeof session.cliSessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(session.cliSessionId))) throw new Error('Agent 会话 ID 无效');
   }
   if (!state.deletedSessionIds.every(id => typeof id === 'string' && !sessionIds.has(id))) throw new Error('已删除会话记录无效');
@@ -188,7 +189,9 @@ export class AppStore {
     }
     if (input.title?.trim()) { session.title = input.title.trim(); session.titleOverridden = true; }
     if (input.lastProfile !== undefined) session.lastProfile = input.lastProfile;
-    if (!Object.keys(input).every(key => key === 'pinned' || key === 'lastProfile')) session.updatedAt = new Date().toISOString();
+    if (input.lastPermissionMode === null) delete session.lastPermissionMode;
+    else if (input.lastPermissionMode !== undefined) session.lastPermissionMode = input.lastPermissionMode;
+    if (!Object.keys(input).every(key => key === 'pinned' || key === 'lastProfile' || key === 'lastPermissionMode')) session.updatedAt = new Date().toISOString();
     this.file.write(state);
     return toSession(session);
   }

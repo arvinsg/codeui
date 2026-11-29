@@ -1,4 +1,4 @@
-import type { AgentCheck, ProfileInput, ModelProfile, DisplayMessage, Project, ProjectPreferences, PromptHistoryItem, RunSnapshot, SessionSummary, SessionPreferences, SettingsInput, SettingsView } from '../shared/types';
+import type { AgentCheck, ProfileInput, ModelProfile, DisplayMessage, Project, ProjectPreferences, PromptHistoryItem, RunSnapshot, SessionSummary, SessionPreferencesInput, SettingsInput, SettingsView } from '../shared/types';
 import { notifyAuthenticationRequired } from './auth-events';
 
 export type AuthStatus = { enabled: boolean; authenticated: boolean; expiresAt: number | null };
@@ -57,7 +57,7 @@ export const api = {
       method: 'POST', body: '{}',
     }),
   messages: (sessionId: string, offset = 0, before?: string) => request<{ messages: DisplayMessage[]; total: number; hasMore: boolean; offset: number; run: RunSnapshot | null }>(`/api/sessions/${sessionId}/messages?offset=${offset}&limit=100${before ? `&before=${encodeURIComponent(before)}` : ''}`),
-  updateSession: (sessionId: string, input: SessionPreferences) =>
+  updateSession: (sessionId: string, input: SessionPreferencesInput) =>
     request<{ session: SessionSummary }>(`/api/sessions/${sessionId}`, {
       method: 'PATCH', body: JSON.stringify(input),
     }),

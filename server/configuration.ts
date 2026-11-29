@@ -179,9 +179,10 @@ export class ConfigurationStore {
     settings.profile = profile.name;
     if (profile.engine === 'antigravity') settings.effort = 'default';
     if (selection.effort !== undefined) settings.effort = selection.effort;
-    if (selection.permissionMode !== undefined) {
+    if (session.scope !== 'daily' && selection.permissionMode !== null && session.lastPermissionMode !== undefined) settings.permissionMode = session.lastPermissionMode;
+    if (selection.permissionMode !== undefined && selection.permissionMode !== null) {
       if (session.scope === 'daily' && selection.permissionMode !== 'default') throw new Error('日常会话仅支持无工具问答');
-      if (selection.permissionMode === 'bypassPermissions' && settings.permissionMode !== 'bypassPermissions' && selection.confirmFullAccess !== true) throw new Error('临时开启完全访问前必须明确确认风险');
+      if (selection.permissionMode === 'bypassPermissions' && settings.permissionMode !== 'bypassPermissions' && selection.confirmFullAccess !== true) throw new Error('开启完全访问前必须明确确认风险');
       settings.permissionMode = selection.permissionMode;
     }
     this.validateWith(data, settings, session.scope === 'daily');
@@ -193,11 +194,11 @@ export class ConfigurationStore {
     const base = { ...publicSession, ...(session.engine || jsonlPath ? { engine: session.engine ?? 'claude' as const } : {}), projectPath: session.scope === 'daily' ? undefined : projectPath, hasTranscript: Boolean(jsonlPath || session.cliSessionId) };
     try {
       const { env: _env, engine: _engine, connection: _connection, ...settings } = this.resolve(session);
-      return { ...base, ...settings };
+      return { ...base, ...settings, defaultPermissionMode: this.defaults(this.key(session)).permissionMode };
     } catch (error) {
       let effective: AgentSettings = { ...BASE };
       try { effective = this.defaults(this.key(session)); } catch {}
-      return { ...base, ...effective, profile: '', effort: 'default', configurationError: error instanceof Error ? error.message : '配置无效' };
+      return { ...base, ...effective, defaultPermissionMode: effective.permissionMode, permissionMode: session.scope === 'daily' ? 'default' : session.lastPermissionMode ?? effective.permissionMode, profile: '', effort: 'default', configurationError: error instanceof Error ? error.message : '配置无效' };
     }
   }
 }

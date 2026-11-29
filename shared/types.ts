@@ -9,8 +9,9 @@ export type ProfileInput = { previousName?: string; name: string; engine?: Agent
 export type AgentCheck = { version: string; loadSession: boolean; model: string; modes: string[]; message: string };
 export type SettingsView = AgentSettings;
 export type SettingsInput = AgentSettings & { confirmFullAccess?: boolean };
-export type SessionPreferences = Partial<Pick<SessionMetadata, 'title' | 'pinned' | 'lastProfile'>>;
-export type RunSelection = { profile?: string; effort?: string; permissionMode?: PermissionMode; confirmFullAccess?: boolean };
+export type SessionPreferences = Partial<Pick<SessionMetadata, 'title' | 'pinned' | 'lastProfile'>> & { lastPermissionMode?: PermissionMode | null };
+export type SessionPreferencesInput = SessionPreferences & { confirmFullAccess?: boolean };
+export type RunSelection = { profile?: string; effort?: string; permissionMode?: PermissionMode | null; confirmFullAccess?: boolean };
 export type AgentCommand = { name: string; description: string; argumentHint: string };
 export type CommandCatalog = { commands: AgentCommand[]; discovered: boolean };
 export type ProjectEntry = { path: string; kind: 'file' | 'directory' };
@@ -28,6 +29,7 @@ export type ProjectPreferences = Partial<Pick<Project, 'name' | 'pinned'>>;
 export type SessionMetadata = {
   id: string;
   lastProfile?: string;
+  lastPermissionMode?: PermissionMode;
   engine?: AgentEngine;
   projectId: string | null;
   scope?: WorkspaceScope;
@@ -40,7 +42,7 @@ export type SessionMetadata = {
   hasTranscript?: boolean;
 };
 
-export type SessionSummary = SessionMetadata & AgentSettings & { configurationError?: string; isEmpty?: boolean };
+export type SessionSummary = SessionMetadata & AgentSettings & { defaultPermissionMode?: PermissionMode; configurationError?: string; isEmpty?: boolean };
 
 export type PromptHistoryItem = {
   sessionId: string;

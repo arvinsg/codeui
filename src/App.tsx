@@ -19,7 +19,7 @@ import { useTheme } from './useTheme';
 import { ThemeMenu } from './components/ThemeMenu';
 import { ConfigurationDialog } from './components/ConfigurationDialog';
 import { EngineSwitchDialog } from './components/EngineSwitchDialog';
-import type { AgentSettings, ModelProfile, Project, RunSelection, SessionSummary, WorkspaceScope } from '../shared/types';
+import type { AgentSettings, ModelProfile, PermissionMode, Project, RunSelection, SessionSummary, WorkspaceScope } from '../shared/types';
 import { draftSession, draftSessionId, isLocalDraft, visibleConversation } from './conversationDraft';
 import { activeRunSelection, composerSettings, type ComposerSelection } from './runSelection';
 import { compareSessions } from '../shared/session-order';
@@ -189,6 +189,21 @@ export default function App() {
       void updateSession(id, { lastProfile: name }).then(() => {
         setSelection(current => current.sessionId === id && current.profile === name ? { ...current, profile: undefined } : current);
       }).catch(cause => setAppError(`模型选择未保存：${cause instanceof Error ? cause.message : String(cause)}`));
+    }
+  };
+  const choosePermission = (mode: PermissionMode | undefined) => {
+    const permissionMode = mode ?? null;
+    const confirmFullAccess = mode === 'bypassPermissions' ? true : undefined;
+    chooseForRun({ permissionMode, confirmFullAccess });
+    if (selectedSession && !newConversation) {
+      const id = selectedSession.id;
+      void updateSession(id, { lastPermissionMode: permissionMode, confirmFullAccess }).then(() => {
+        setSelection(current => {
+          if (preferenceSaves.current.has(id) || current.sessionId !== id || current.permissionMode !== permissionMode) return current;
+          const { permissionMode: _permissionMode, confirmFullAccess: _confirmFullAccess, ...remaining } = current;
+          return remaining;
+        });
+      }).catch(cause => setAppError(`权限选择未保存：${cause instanceof Error ? cause.message : String(cause)}`));
     }
   };
   const switchEngine = () => {
@@ -391,8 +406,8 @@ export default function App() {
       value={drafts[selectedSession.id] || ''} onChange={value => setDrafts(current => ({ ...current, [selectedSession.id]: value }))}
       profiles={profiles} profile={displayedSettings!.profile} effort={displayedSettings!.effort} daily={scope === 'daily'}
       onProfileChange={chooseProfile} onEffortChange={effort => chooseForRun({ effort: effort === selectedSession.effort ? undefined : effort })}
-      permissionMode={selection.sessionId === selectedSession.id ? selection.permissionMode : undefined} defaultPermissionMode={selectedSession.permissionMode}
-      onPermissionChange={permissionMode => chooseForRun({ permissionMode, confirmFullAccess: permissionMode === 'bypassPermissions' ? true : undefined })}
+      permissionMode={selection.sessionId === selectedSession.id && Object.hasOwn(selection, 'permissionMode') ? selection.permissionMode : selectedSession.lastPermissionMode} defaultPermissionMode={selectedSession.defaultPermissionMode ?? selectedSession.permissionMode}
+      onPermissionChange={choosePermission}
       onSend={() => void send()} onAbort={() => chat.abort(selectedSession.id)} running={chat.view.running} connected={chat.connected}
       autoFocus={hero} hero={hero}
       sending={chat.sendingIds.has(selectedSession.id) || preparingIds.has(selectedSession.id)} disabled={(!newConversation && !chat.view.loaded) || !profiles.some(profile => profile.name === displayedSettings!.profile)}
