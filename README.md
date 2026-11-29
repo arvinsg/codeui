@@ -1,6 +1,6 @@
 # Arvin UI
 
-一个以 Claude Code CLI 或 Antigravity ACP 为执行引擎的轻量 Web UI，默认本机使用，也支持启用 Token 后安全访问远端部署。
+一个以 Claude Code CLI 或 Antigravity ACP 为执行引擎的轻量 Web UI，默认本机使用，也支持强制 Token 登录的内网 IP 直连或 HTTPS 反向代理访问。
 
 ## 当前能力
 
@@ -51,12 +51,29 @@ npm run dev
 
 开发入口：`http://127.0.0.1:5173`。首次启动后，在「左下角工作台设置 → 模型配置」添加模型，或手动编辑 `~/.arvinui/config.json`。
 
+### 生产启停（macOS / Linux）
+
+首次部署运行 `npm ci` 安装依赖（构建需要 devDependencies），然后使用：
+
 ```bash
-npm run build
-npm start
+./start.sh                    # 构建前后端，后台启动，默认端口 4310
+./stop.sh                     # 正常停止后端及运行中的 Agent 任务
+./stop.sh && ./start.sh       # 更新代码后重新构建并重启
+./start.sh --port 8080        # 指定监听端口
+./start.sh --host 10.0.0.10 --port 8080
+./start.sh --no-build         # 已构建且代码未变化时，跳过构建
 ```
 
-生产入口：`http://127.0.0.1:4310`。服务只监听 loopback；远程访问使用 SSH 隧道或明确配置的 HTTPS 反向代理，见「访问保护与远程部署」。生产构建后需要重启后端、刷新页面，构建不会自动更新运行中的进程。
+- 一个生产后端同时提供前端页面、API 和 WebSocket，不需要单独启动 Vite；无需 `nohup` 或在命令末尾加 `&`，退出 SSH 不会停止后台服务。
+- SSH 默认 Node 过旧时，可设置 `ARVINUI_NODE_BIN=/绝对路径/bin/node`，或创建项目私有链接 `.runtime/node` 指向 Node 22+ 可执行文件。优先级为环境变量 → 项目链接 → PATH；构建和服务使用同一运行时，不需要修改系统 Node、全局 shell 配置或 CLI 配置。`.runtime` 不会提交 Git。
+- 端口优先级：`--port` / `-p` → `ARVINUI_PORT` 环境变量 → 项目根目录 `.env` → `4310`，只接受 1–65535 的整数。长期部署建议在 `.env` 中设置 `ARVINUI_PORT=8080`，以后无需重复传参；脚本会从任何工作目录正确读取它。`ARVINUI_WEB_PORT` 仅用于开发模式。
+- 地址优先级：`--host` → `ARVINUI_HOST` 环境变量 → `.env` → `127.0.0.1`。支持本机网卡的具体 IPv4 / IPv6 地址，不接受主机名、带端口的地址或 `0.0.0.0` / `::` 全网卡监听。非回环地址强制配置有效 Token，改地址后需先停止再启动。
+- 默认每次启动构建最新代码；重复启动已运行的服务不会重新构建或再开进程。更改端口、配置或代码后，先停止再启动；构建失败不会启动旧版本冒充成功。
+- PID 和身份标记保存在项目内 `.runtime/server.json`，日志在 `.runtime/server.log`，上次启动日志保留为 `.runtime/server.log.1`；这些文件不会提交 Git。可用 `tail -f .runtime/server.log` 查看日志。启停记录不包含模型密钥，不修改 CLI 配置或聊天记录。
+- `stop.sh` 根据进程身份停止服务，不按端口杀进程。它不管理通过 `npm start`、开发模式或 systemd 启动的进程；首次改用脚本前，请在原启动方式中停止旧服务。重复停止无副作用，过期 PID 会被清理。停止等待最多 30 秒，超时保留记录并报错，不强杀或悄悄遗留 Agent。
+- 脚本等待后端实际完成监听才报告成功（最多 60 秒），不依赖 Claude CLI 健康检查，因此只使用 Antigravity 时也能正常启动。它不是守护进程，不提供崩溃自动重启或开机自启；如需这些能力，构建后由 systemd 等直接管理 `npm start`，不要与脚本混用。
+
+默认生产入口：`http://127.0.0.1:4310`。云端可以显式绑定内网 IP 并开启 Token 登录，也可以使用 SSH 隧道或 HTTPS 反向代理，见「访问保护与远程部署」。IP 直连是 HTTP，不要直接将 Agent 工作台暴露到公网明文 HTTP。
 
 ## 配置：只有一份 JSON
 
@@ -125,29 +142,47 @@ chmod 600 ~/.arvinui/config.json
 - 每次登录换取独立的 HttpOnly、SameSite=Strict Cookie。浏览器不把主 Token 放进 localStorage、sessionStorage 或 URL；主 Token 仅在登录提交时发送给本站，配置 API 不返回它，也不把它作为模型环境变量传给 Agent。
 - 登录默认从登录时起 **7 天绝对有效**，活动不会续期；`sessionTtlDays` 可配置为 1–30 的整数。有效期内刷新或重新打开同一浏览器无需重输，过期后重新输入原 Token 即可。
 - 左下角「退出登录」注销当前浏览器的登录；同一 Cookie 的其他标签页也会失效，不影响其他浏览器。更改 Token 或登录策略会使所有旧登录失效；配置热重载，无需为轮换 Token 重启服务。后端重启后内存中的登录会话清空，需要重新登录。
-- 未提供 `auth` 或设置 `enabled: false` 时免登录，仅适用于可信本机环境。启用时缺失/无效 Token、配置文件损坏或运行中被删除，会拒绝访问，不会降级为免登录；配置错误需在服务端修复。
+- 未提供 `auth` 或设置 `enabled: false` 时免登录，仅适用于可信本机回环监听。配置非回环 `ARVINUI_HOST` 或 `ARVINUI_PUBLIC_ORIGIN` 后，缺失、关闭或无效 Token 会直接拒绝启动，即使绕过脚本使用 `npm start` 也一样。运行中关闭鉴权、移除 Token 或损坏/删除配置文件，API 会返回 503，WebSocket 会失效，不会降级为免登录；修复配置后需重新登录。
 - 同一连接来源 5 分钟内失败 5 次后暂时限制登录，全局失败上限为 50 次；最多保留 128 个有效登录。SSH/反向代理通常共享一个来源地址，限流也会共享；不信任客户端伪造的转发 IP。
 - 这是单用户工作台入口保护，不是多用户权限隔离。Token 在服务端配置文件中明文保存；完全访问的 Agent 或本机同权限进程仍可能读到该文件，鉴权不构成文件系统沙箱。
 
 ### 远端访问
 
-在远端开发机安装 CLI、部署此项目、配置模型和 Token，然后用进程管理器（如 systemd）保持生产后端运行，不要依赖会随 SSH 退出而终止的前台进程。远端只需这一套 Arvin，不需要额外的调度服务。
+在远端开发机安装 CLI、部署此项目、配置模型和 Token，然后使用 `./start.sh --port 8080` 后台启动。需要崩溃重启、开机自启时再使用 systemd 等进程管理器直接管理 `npm start`。远端只需这一套 Arvin，不需要额外的调度服务。
 
-优先使用 SSH 隧道，本机转发端口与远端服务端口保持一致：
-
-```bash
-ssh -N -L 127.0.0.1:4310:127.0.0.1:4310 user@remote-host
-```
-
-在本机打开 `http://127.0.0.1:4310` 并输入 Token。服务仍只监听远端的 `127.0.0.1`，无需开放后端端口。
-
-如需要直接通过域名访问，应使用生产构建和 HTTPS 反向代理，并在启动后端前设置：
+**内网 IP 直连**：先按「启用 Token」在云主机的 `~/.arvinui/config.json` 中增加 `auth` 配置（保留已有模型配置），再执行：
 
 ```bash
-ARVINUI_PUBLIC_ORIGIN=https://arvin.example.com npm start
+./start.sh --host 10.0.0.10 --port 8080
 ```
 
-此变量只允许一个不含路径、查询或凭据的 HTTPS 来源，且要求 `auth.enabled: true`；不提供公开明文 HTTP 模式。反向代理需部署在同机或可信的私有通道上，保留外部 `Host`、原始 `Origin`，转发 `/api`、静态资源及 `/ws` 的 WebSocket Upgrade，并为长连接设置合适的超时；不要缓存 API/登录响应。此模式使用 Secure、`__Host-` Cookie；请通过配置的 HTTPS 域名访问，不混用本机 HTTP 登录。配置公开来源或更改端口后需重启后端。
+本机访问 `http://10.0.0.10:8080`，使用配置的访问 Token 登录。也可将下列两项写入项目根目录 `.env`，之后只需 `./start.sh`：
+
+```dotenv
+ARVINUI_HOST=10.0.0.10
+ARVINUI_PORT=8080
+```
+
+- 地址必须属于云主机网卡，本机需能路由到该地址，例如同一内网或已连接 VPN。修改监听地址不会自动打通云内网；安全组、防火墙只放行需要访问的客户端 IP 和端口。
+- 只允许配置的 IP / 端口及已有本机来源，任意域名、其他 IP / 端口或外站 Origin 不会自动加入允许列表。API 与 WebSocket 都必须登录，登录限流、Token 轮换和失效机制保持有效。
+- HTTP 直连的 Cookie 为 HttpOnly、SameSite=Strict、Host-only，不设置只适用于 HTTPS 的 Secure / `__Host-` 标记。Token 登录**不等于传输加密**，仅用于可信内网/VPN；公网继续使用 HTTPS。不要同时设置 `ARVINUI_PUBLIC_ORIGIN` 又尝试 HTTP IP 登录，两种访问模式不要混用。
+- HTTP 环境下，消息发送、配置变量行和复制按钮不再依赖仅安全上下文可用的浏览器 API；浏览器拒绝复制时仍会提示手动复制，不绕过权限拒绝。
+
+**SSH 隧道**：不需要绑定内网地址时，保持默认回环监听；本机转发端口与远端服务端口保持一致：
+
+```bash
+ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 user@remote-host
+```
+
+在本机打开 `http://127.0.0.1:8080` 并输入 Token。服务仍只监听远端的 `127.0.0.1`，无需开放后端端口。
+
+**HTTPS 域名访问**：使用生产构建和 HTTPS 反向代理，并在启动后端前设置：
+
+```bash
+ARVINUI_PUBLIC_ORIGIN=https://arvin.example.com ./start.sh --port 8080
+```
+
+此变量也可写入 `.env`。它只允许一个不含路径、查询或凭据的 HTTPS 来源，且要求 `auth.enabled: true`。默认回环监听时，反向代理上游填写 `http://127.0.0.1:8080`（与实际后端地址及端口一致），保留外部 `Host`、原始 `Origin`，转发 `/api`、静态资源及 `/ws` 的 WebSocket Upgrade，并为长连接设置合适的超时；不要缓存 API/登录响应。此模式使用 Secure、`__Host-` Cookie；请通过配置的 HTTPS 域名访问，不混用本机或内网 IP 的 HTTP 登录。配置公开来源或更改监听地址、端口后需重启后端。
 
 ### 断线与任务生命周期
 

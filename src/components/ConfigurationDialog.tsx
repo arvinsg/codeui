@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { ChevronLeft, Plus, Settings2, Trash2, X } from 'lucide-react';
 import { api } from '../api';
+import { createClientId } from '../browser-platform';
 import type { AgentEngine, GatewayConnection, AgentSettings, EnvironmentField, ModelProfile, Project, SettingsView } from '../../shared/types';
 import { useDialogFocus } from './useDialogFocus';
 import { FullAccessWarning } from './PermissionControls';
@@ -29,7 +30,7 @@ function EnvironmentEditor({ rows, onChange }: { rows: EnvDraft[]; onChange: (ro
       <input aria-label={`变量 ${index + 1} 值`} type={SECRET_KEYS.has(row.key) ? 'password' : 'text'} autoComplete="new-password" disabled={row.mode !== 'set'} value={row.mode === 'set' || (row.mode === 'keep' && !SECRET_KEYS.has(row.key)) ? row.value : ''} placeholder={row.mode === 'keep' ? '已保存，不回显' : row.mode === 'unset' ? '不传递此变量' : '输入变量值'} onChange={event => update(row.id, { value: event.target.value })} />
       <button type="button" className="icon-button" aria-label={`移除变量 ${index + 1}`} onClick={() => onChange(rows.filter(item => item.id !== row.id))}><Trash2 size={15} /></button>
     </div>)}
-    <button type="button" className="button secondary" disabled={rows.length >= ENV_KEYS.length} onClick={() => onChange([...rows, { id: crypto.randomUUID(), key: ENV_KEYS.find(key => !rows.some(row => row.key === key))!, value: '', mode: 'set' }])}><Plus size={14} />添加变量</button>
+    <button type="button" className="button secondary" disabled={rows.length >= ENV_KEYS.length} onClick={() => onChange([...rows, { id: createClientId(), key: ENV_KEYS.find(key => !rows.some(row => row.key === key))!, value: '', mode: 'set' }])}><Plus size={14} />添加变量</button>
   </fieldset>;
 }
 

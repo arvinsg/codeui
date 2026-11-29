@@ -2,6 +2,10 @@ node_modules/
 dist/
 dist-server/
 .env
+.env.*
+.runtime/
+/config.json
+/state.json
 *.log
 .DS_Store
 playwright-report/

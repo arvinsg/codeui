@@ -25,7 +25,7 @@ beforeAll(async () => {
   origin = `http://127.0.0.1:${port}`;
   child = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
     cwd: process.cwd(),
-    env: { ...process.env, HOME: directory, ARVINUI_PORT: String(port), ARVINUI_WEB_PORT: String(port), ARVINUI_HOME: directory, CLAUDE_CONFIG_DIR: path.join(directory, 'claude'), CLAUDE_CLI_PATH: path.join(directory, 'nonexistent-claude') },
+    env: { ...process.env, HOME: directory, ARVINUI_HOST: '127.0.0.1', ARVINUI_PORT: String(port), ARVINUI_WEB_PORT: String(port), ARVINUI_HOME: directory, CLAUDE_CONFIG_DIR: path.join(directory, 'claude'), CLAUDE_CLI_PATH: path.join(directory, 'nonexistent-claude') },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   await new Promise<void>((resolve, reject) => {

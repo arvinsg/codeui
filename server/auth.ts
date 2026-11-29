@@ -38,14 +38,14 @@ export class AuthService {
       const auth = this.readConfiguration();
       validateAuthConfiguration(auth);
       const policy = { enabled: auth?.enabled ?? false, token: auth?.token ?? '', sessionTtlDays: auth?.sessionTtlDays ?? 7 };
-      if (this.requireEnabled && !policy.enabled) throw new Error('公开访问地址必须启用 Token 鉴权');
+      if (this.requireEnabled && !policy.enabled) throw new Error('非本机监听或公开访问必须启用 Token 鉴权');
       const fingerprint = digest(JSON.stringify(policy)).toString('hex');
       if (fingerprint !== this.fingerprint) { this.sessions.clear(); this.fingerprint = fingerprint; }
       this.policy = policy;
       return policy;
     } catch {
       this.sessions.clear();
-      throw new AuthError('访问安全配置无效，请在服务端检查 config.json；未切换为免登录模式', 503, 'AUTH_CONFIGURATION_INVALID');
+      throw new AuthError(`访问安全配置无效，请在服务端检查 config.json${this.requireEnabled ? ' 的 auth.enabled 和有效访问 Token；非本机监听或公开访问不允许免登录' : '；未切换为免登录模式'}`, 503, 'AUTH_CONFIGURATION_INVALID');
     }
   }
 

@@ -1,7 +1,23 @@
 import { homedir } from 'node:os';
+import { isIP } from 'node:net';
 import path from 'node:path';
 
+const readPort = (name: string, fallback: number): number => {
+  const value = process.env[name] ?? String(fallback);
+  const port = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`${name} 必须为 1–65535 的整数`);
+  return port;
+};
+
 const dataDirectory = path.resolve(process.env.ARVINUI_HOME || path.join(homedir(), '.arvinui'));
+const rawHost = (process.env.ARVINUI_HOST ?? '127.0.0.1').trim();
+if (!isIP(rawHost) || rawHost.includes('%')) throw new Error('ARVINUI_HOST 必须为具体 IPv4 或 IPv6 地址，不含端口、方括号或区域 ID');
+const host = isIP(rawHost) === 6 ? new URL(`http://[${rawHost}]`).hostname.slice(1, -1) : rawHost;
+if (['0.0.0.0', '::', '::ffff:0:0'].includes(host)) throw new Error('请指定具体监听 IP，不支持 0.0.0.0 或 :: 全网卡监听');
+const remoteAccess = host !== '::1' && !host.startsWith('127.');
+const port = readPort('ARVINUI_PORT', 4310);
+const authority = `${isIP(host) === 6 ? `[${host}]` : host}:${port}`;
+const listenOrigin = new URL(`http://${authority}`).origin;
 const publicOrigin = process.env.ARVINUI_PUBLIC_ORIGIN?.trim();
 if (publicOrigin) {
   const parsed = new URL(publicOrigin);
@@ -9,10 +25,13 @@ if (publicOrigin) {
 }
 
 export const config = {
-  host: '127.0.0.1',
+  host,
+  listenOrigin,
+  remoteAccess,
+  requireAuth: remoteAccess || Boolean(publicOrigin),
   publicOrigin: publicOrigin ? new URL(publicOrigin).origin : undefined,
-  port: Number(process.env.ARVINUI_PORT || 4310),
-  webPort: Number(process.env.ARVINUI_WEB_PORT || 5173),
+  port,
+  webPort: readPort('ARVINUI_WEB_PORT', 5173),
   cliPath: process.env.CLAUDE_CLI_PATH || 'claude',
   agyPath: process.env.AGY_CLI_PATH || 'agy',
   agentDirectory: path.join(dataDirectory, 'agents'),
@@ -23,8 +42,8 @@ export const config = {
   dailyDirectory: path.join(dataDirectory, 'daily'),
 };
 
-export const isAllowedOrigin = (origin: string | undefined): boolean => Boolean(origin && (origin === config.publicOrigin || isLoopbackOrigin(origin, config.port, config.webPort)));
-export const isAllowedHost = (host: string | undefined): boolean => Boolean(host && (isLoopbackOrigin(`http://${host}`, config.port, config.webPort) || (config.publicOrigin && `https://${host}` === config.publicOrigin)));
+export const isAllowedOrigin = (origin: string | undefined): boolean => Boolean(origin && (origin === config.publicOrigin || (!config.publicOrigin && origin === config.listenOrigin) || isLoopbackOrigin(origin, config.port, config.webPort)));
+export const isAllowedHost = (host: string | undefined): boolean => Boolean(host && ((!config.publicOrigin && (host === authority || host === new URL(config.listenOrigin).host)) || isLoopbackOrigin(`http://${host}`, config.port, config.webPort) || (config.publicOrigin && `https://${host}` === config.publicOrigin)));
 
 export const isLoopbackOrigin = (origin: string | undefined, serverPort: number, webPort: number): boolean => {
   if (!origin) return false;

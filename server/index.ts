@@ -30,7 +30,7 @@ const releaseDataLock = acquireDataLock(config.dataDirectory);
 process.once('exit', releaseDataLock);
 const store = new AppStore();
 const configuration = new ConfigurationStore();
-const auth = new AuthService(() => configuration.auth(), `${config.publicOrigin ? '__Host-' : ''}arvin_session_${config.port}`, Date.now, Boolean(config.publicOrigin));
+const auth = new AuthService(() => configuration.auth(), `${config.publicOrigin ? '__Host-' : ''}arvin_session_${config.port}`, Date.now, config.requireAuth);
 const runs = new RunRegistry();
 const runtime = new AgentRuntime(store, runs, configuration);
 const projectFiles = new ProjectFiles();
@@ -435,7 +435,9 @@ await synchronizeSessions().catch(error => console.error('启动时历史不可�
 const storageSweep = setInterval(() => { void synchronizeSessions().catch(error => console.error('会话同步失败，未清理状态：', error instanceof Error ? error.message : String(error))); }, 60_000);
 storageSweep.unref();
 server.listen(config.port, config.host, () => {
-  console.log(`Arvin UI server: http://${config.host}:${config.port}`);
+  console.log(`Arvin UI server: ${config.listenOrigin}`);
+  if (config.remoteAccess && !config.publicOrigin) console.warn('已启用非本机 HTTP 监听及强制 Token 登录；仅用于可信内网/VPN，公网请使用 HTTPS 反向代理。');
+  if (process.connected) process.send?.({ type: 'arvinui:ready' }, () => {});
 });
 
 const shutdown = async (): Promise<void> => {

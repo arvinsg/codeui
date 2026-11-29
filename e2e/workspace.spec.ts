@@ -2,7 +2,7 @@ import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import type { ClientCommand, ModelProfile, DisplayMessage, RunEvent, RunSnapshot, ServerFrame, SessionSummary, SettingsView } from '../shared/types';
 import { applyMessageEvent } from '../shared/message-state';
 
-async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?: boolean; disconnectOnSend?: boolean; rejectPreferences?: boolean; manySessions?: boolean; manyTurns?: boolean; turnCount?: number; paged?: boolean; omitAck?: boolean; omitEvents?: boolean; unknownSend?: boolean } = {}) {
+async function workspace(page: Page, options: { url?: string; rejectSend?: boolean; activeRun?: boolean; disconnectOnSend?: boolean; rejectPreferences?: boolean; manySessions?: boolean; manyTurns?: boolean; turnCount?: number; paged?: boolean; omitAck?: boolean; omitEvents?: boolean; unknownSend?: boolean } = {}) {
   const projects = [{ id: 'alpha', name: 'arvinui', path: '/workspace/arvinui', pinned: false }, { id: 'beta', name: 'design-system', path: '/workspace/design-system', pinned: false }];
   const session = (id: string, projectId: string | null, title: string): SessionSummary => ({ id, projectId, scope: projectId ? 'project' : 'daily', title, pinned: false, profile: '默认模型', effort: 'default', permissionMode: 'default', createdAt: '2026-11-28T07:00:00Z', updatedAt: '2026-11-28T07:00:00Z', projectName: projects.find(project => project.id === projectId)?.name || '日常会话', hasTranscript: id === 'review' });
   const profiles: ModelProfile[] = [{ name: '默认模型', environment: [] }, { name: 'gateway-model', environment: [] }];
@@ -169,7 +169,7 @@ async function workspace(page: Page, options: { rejectSend?: boolean; activeRun?
   });
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto('/');
+  await page.goto(options.url || '/');
   await expect.poll(() => connectionCount).toBeGreaterThan(0);
   await expect(page.locator('.connection-banner')).toHaveCount(0);
   await expect(page.getByRole('combobox', { name: '消息输入' })).toBeEnabled();
@@ -592,6 +592,41 @@ test('user message copy failure is visible and does not change the message', asy
   await page.getByRole('button', { name: '复制消息', exact: true }).click();
   await expect(page.getByText('请手动复制', { exact: true })).toBeVisible();
   await expect(page.locator('.user-bubble')).toHaveText('检查会话恢复与工具调用，优先修复影响体验的问题。');
+});
+
+test('non-local HTTP supports sending, configuration rows and copying without secure-context APIs', async ({ page }) => {
+  const origin = 'http://arvin-private.test:5432';
+  await page.route(`${origin}/**`, async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.startsWith('/api/')) { await route.fallback(); return; }
+    url.hostname = '127.0.0.1';
+    await route.fulfill({ response: await route.fetch({ url: url.toString() }) });
+  });
+  const fixture = await workspace(page, { url: origin });
+  expect(await page.evaluate(() => ({ secure: isSecureContext, uuid: typeof crypto.randomUUID, clipboard: typeof navigator.clipboard }))).toEqual({ secure: false, uuid: 'undefined', clipboard: 'undefined' });
+  await page.getByText('梳理会话与流式消息流程', { exact: true }).click();
+  await page.evaluate(() => {
+    document.execCommand = command => {
+      if (command !== 'copy') return false;
+      (window as unknown as { copied: string }).copied = (document.activeElement as HTMLTextAreaElement).value;
+      return true;
+    };
+  });
+  await page.locator('.user-bubble').hover();
+  await page.getByRole('button', { name: '复制消息', exact: true }).click();
+  await expect(page.getByRole('button', { name: '已复制', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { copied: string }).copied)).toBe('检查会话恢复与工具调用，优先修复影响体验的问题。');
+  await expect(page.locator('body > textarea')).toHaveCount(0);
+  await page.getByRole('button', { name: '工作台设置' }).click();
+  await page.getByRole('button', { name: '添加模型', exact: true }).click();
+  await page.getByRole('button', { name: '添加变量', exact: true }).click();
+  await expect(page.getByRole('combobox', { name: '变量 1 名称' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('从内网 HTTP 发送');
+  await page.getByRole('combobox', { name: '消息输入' }).press('Enter');
+  await expect.poll(() => fixture.commands.filter(command => command.type === 'chat.send').length).toBe(1);
+  expect(fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ text: '从内网 HTTP 发送', requestId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
+  expect(fixture.errors).toEqual([]);
 });
 
 test.describe('touch composer', () => {

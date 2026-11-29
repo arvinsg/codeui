@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { copyText } from '../browser-platform';
 
 export function CopyButton({ text, label, iconOnly = false }: { text: string; label: string; iconOnly?: boolean }) {
   const [status, setStatus] = useState<'idle' | 'copied' | 'error'>('idle');
   const timer = useRef<ReturnType<typeof setTimeout>>();
   useEffect(() => () => clearTimeout(timer.current), []);
   const copy = async () => {
-    try { await navigator.clipboard.writeText(text); setStatus('copied'); }
+    try { await copyText(text); setStatus('copied'); }
     catch { setStatus('error'); }
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setStatus('idle'), 1800);

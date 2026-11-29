@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
+import { createClientId } from './browser-platform';
 import { lastSeqForSubscription, selectSession, sessionReducer, type SessionAction, type SessionsViewState } from './sessionReducer';
 import { notifyAuthenticationRequired } from './auth-events';
 import { pruneSessionViews } from './sessionCache';
@@ -187,7 +188,7 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
   const sendChat = useCallback(async (input: ChatSendInput) => {
     if (selectSession(stateRef.current, input.sessionId).running || [...pending.current.values()].some(request => request.sessionId === input.sessionId)) throw new Error('当前会话已有任务正在提交或运行');
     if (selectSession(stateRef.current, input.sessionId).hasNewer) await loadSession(input.sessionId);
-    const requestId = crypto.randomUUID();
+    const requestId = createClientId();
     setSendingIds(current => new Set([...current, input.sessionId]));
     try {
       await new Promise<boolean>((resolve, reject) => {

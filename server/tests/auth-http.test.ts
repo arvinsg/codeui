@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import { get } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -12,10 +13,10 @@ const token = 'integration-access-token-with-32-random-characters';
 const headers = { 'Content-Type': 'application/json', 'X-Arvin-Request': '1' };
 type Fixture = { directory: string; origin: string; child: ChildProcess; configuration: Record<string, unknown>; output: () => string };
 
-async function start(publicOrigin = '', enabled = true): Promise<Fixture> {
+async function start(publicOrigin = '', enabled = true, host = '127.0.0.1'): Promise<Fixture> {
   const directory = await mkdtemp(path.join(tmpdir(), 'arvin-auth-tests-'));
   const probe = createServer();
-  await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>(resolve => probe.listen(0, host, resolve));
   const port = (probe.address() as { port: number }).port;
   await new Promise<void>(resolve => probe.close(() => resolve()));
   const configuration = { version: 1, profiles: [{ name: 'test', env: { ANTHROPIC_BASE_URL: 'https://gateway.invalid', ANTHROPIC_API_KEY: 'model-key-not-access-token' } }], defaults: { global: { profile: 'test', effort: 'default', permissionMode: 'default' } }, auth: { enabled, token } };
@@ -25,7 +26,7 @@ async function start(publicOrigin = '', enabled = true): Promise<Fixture> {
   let output = '';
   const child = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
     cwd: process.cwd(),
-    env: { ...process.env, HOME: directory, ARVINUI_HOME: directory, ARVINUI_PORT: String(port), ARVINUI_WEB_PORT: String(port), ARVINUI_PUBLIC_ORIGIN: publicOrigin, CLAUDE_CONFIG_DIR: path.join(directory, 'claude'), CLAUDE_CLI_PATH: executable },
+    env: { ...process.env, HOME: directory, ARVINUI_HOME: directory, ARVINUI_HOST: host, ARVINUI_PORT: String(port), ARVINUI_WEB_PORT: String(port), ARVINUI_PUBLIC_ORIGIN: publicOrigin, CLAUDE_CONFIG_DIR: path.join(directory, 'claude'), CLAUDE_CLI_PATH: executable },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout?.on('data', chunk => { output += String(chunk); });
@@ -36,7 +37,7 @@ async function start(publicOrigin = '', enabled = true): Promise<Fixture> {
     child.once('exit', code => { clearTimeout(timer); reject(new Error(`Auth server exited: ${code}`)); });
     child.stdout?.on('data', chunk => { if (String(chunk).includes('Arvin UI server:')) { clearTimeout(timer); resolve(); } });
   }).catch(async error => { await rm(directory, { recursive: true, force: true }); throw error; });
-  return { directory, origin: `http://127.0.0.1:${port}`, child, configuration, output: () => output };
+  return { directory, origin: `http://${host}:${port}`, child, configuration, output: () => output };
 }
 
 async function stop(fixture: Fixture) {
@@ -212,4 +213,54 @@ describe('explicit HTTPS reverse-proxy deployment', () => {
     } finally { await stop(fixture); }
     await expect(start('https://arvin.example', false)).rejects.toThrow('Auth server exited');
   }, 20000);
+});
+
+const networkAddress = Object.values(networkInterfaces()).flat().find(address => address?.family === 'IPv4' && !address.internal)?.address;
+
+describe.skipIf(!networkAddress)('authenticated private IP access', () => {
+  it('refuses to start on a non-loopback interface when authentication is disabled', async () => {
+    await expect(start('', false, networkAddress)).rejects.toThrow('Auth server exited');
+  }, 15_000);
+
+  it('protects direct-IP HTTP and websocket traffic and fails closed if auth is removed at runtime', async () => {
+    const fixture = await start('', true, networkAddress);
+    try {
+      expect(await fetch(fixture.origin + '/api/auth/status').then(response => response.json())).toMatchObject({ enabled: true, authenticated: false });
+      expect((await fetch(fixture.origin + '/api/projects')).status).toBe(401);
+      const { cookie, response } = await login(fixture, token, { Origin: fixture.origin });
+      expect(response.headers.get('set-cookie')).toContain('HttpOnly; SameSite=Strict;');
+      expect(response.headers.get('set-cookie')).not.toContain('Secure');
+      expect(cookie).not.toMatch(/^__Host-/);
+      expect((await fetch(fixture.origin + '/api/projects', { headers: { Cookie: cookie, Origin: fixture.origin } })).status).toBe(200);
+      expect((await fetch(fixture.origin + '/api/projects', { headers: { Cookie: cookie, Origin: 'http://evil.example' } })).status).toBe(403);
+      const foreignHost = await new Promise<number | undefined>((resolve, reject) => {
+        get(fixture.origin + '/api/projects', { headers: { Cookie: cookie, Host: 'evil.example' } }, response => { response.resume(); resolve(response.statusCode); }).once('error', reject);
+      });
+      expect(foreignHost).toBe(403);
+      expect((await fetch(fixture.origin + '/api/daily/sessions', { method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: '{}' })).status).toBe(403);
+      for (const [credential, origin, status] of [[undefined, fixture.origin, 401], [cookie, 'http://evil.example', 403]] as const) {
+        const connection = socket(fixture, credential, origin);
+        await new Promise<void>((resolve, reject) => {
+          connection.once('open', () => { connection.close(); reject(new Error('Unexpected remote websocket access')); });
+          connection.once('error', reject);
+          connection.once('unexpected-response', (_request, response) => { expect(response.statusCode).toBe(status); response.resume(); connection.removeAllListeners('error'); connection.on('error', () => {}); connection.terminate(); resolve(); });
+        });
+      }
+      const connection = socket(fixture, cookie);
+      await once(connection, 'open');
+      try {
+        const closed = once(connection, 'close');
+        await writeFile(path.join(fixture.directory, 'config.json'), JSON.stringify({ ...fixture.configuration, auth: { enabled: false } }));
+        expect((await fetch(fixture.origin + '/api/projects', { headers: { Cookie: cookie } })).status).toBe(503);
+        expect((await closed)[0]).toBe(4401);
+      } finally { connection.close(); }
+      for (const auth of [undefined, { enabled: true, token: 'short' }]) {
+        await writeFile(path.join(fixture.directory, 'config.json'), JSON.stringify({ ...fixture.configuration, auth }));
+        expect((await fetch(fixture.origin + '/api/auth/status')).status).toBe(503);
+      }
+      await writeFile(path.join(fixture.directory, 'config.json'), JSON.stringify(fixture.configuration));
+      expect((await fetch(fixture.origin + '/api/projects', { headers: { Cookie: cookie } })).status).toBe(401);
+      expect(fixture.output()).not.toContain(token);
+    } finally { await stop(fixture); }
+  }, 15_000);
 });
