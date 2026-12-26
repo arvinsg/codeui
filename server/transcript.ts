@@ -3,7 +3,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { createHash } from 'node:crypto';
 import { config } from './config.js';
-import { readIndexedHistory } from './history-index.js';
+import { iterateIndexedHistory, readIndexedHistory } from './history-index.js';
 import type { DisplayBlock, DisplayMessage, PromptHistoryItem, ToolBlock } from '../shared/types.js';
 
 type RawRecord = Record<string, any>;
@@ -44,6 +44,14 @@ const visibleUserText = (content: unknown): string => {
     .join('\n');
 };
 
+const isTaskNotification = (raw: RawRecord): boolean => {
+  if (raw.origin?.kind) return raw.origin.kind === 'task-notification';
+  const message = raw.message || raw;
+  if (message?.role !== 'user') return false;
+  const text = visibleUserText(message.content);
+  return text.startsWith('<task-notification>') && !text.replace(/<task-notification>[\s\S]*?<\/task-notification>/g, '').trim();
+};
+
 export function assistantDisplayMessage(raw: RawRecord, sessionId: string, fallbackId: string, createdAt: string): DisplayMessage | null {
   const message = raw.message || raw;
   if (message?.role !== 'assistant' || !Array.isArray(message.content)) return null;
@@ -70,7 +78,7 @@ export function assistantDisplayMessage(raw: RawRecord, sessionId: string, fallb
 }
 
 export function userDisplayMessage(raw: RawRecord, sessionId: string): DisplayMessage | null {
-  if ((raw.type && raw.type !== 'user') || raw.isMeta === true || raw.isSynthetic === true || raw.parent_tool_use_id || raw.isSidechain === true) return null;
+  if ((raw.type && raw.type !== 'user') || raw.isMeta === true || raw.isSynthetic === true || raw.parent_tool_use_id || raw.isSidechain === true || isTaskNotification(raw)) return null;
   const message = raw.message || raw;
   if (message?.role !== 'user') return null;
   const text = visibleUserText(message.content);
@@ -89,7 +97,7 @@ export function userDisplayMessage(raw: RawRecord, sessionId: string): DisplayMe
 }
 
 export function commandDisplayMessage(raw: RawRecord, sessionId: string): DisplayMessage | null {
-  if (raw.parent_tool_use_id || raw.isSidechain === true) return null;
+  if (raw.parent_tool_use_id || raw.isSidechain === true || isTaskNotification(raw)) return null;
   let text = '';
   if (raw.type === 'system' && raw.subtype === 'local_command_output' && typeof raw.content === 'string') text = raw.content;
   else if (raw.type === 'system' && raw.subtype === 'compact_boundary') text = '上下文已压缩，可以继续当前会话。';
@@ -240,8 +248,9 @@ async function summarizeTranscript(jsonlPath: string): Promise<DiscoveredSession
     if (typeof raw.timestamp === 'string') lastTimestamp = raw.timestamp;
     if (raw.type === 'ai-title' && raw.aiTitle) title = String(raw.aiTitle);
     if (raw.type === 'custom-title' && raw.customTitle) title = String(raw.customTitle);
-    if (!firstPrompt && raw.message?.role === 'user' && raw.isMeta !== true) {
-      firstPrompt = visibleUserText(raw.message.content).replace(/\s+/g, ' ').slice(0, 72);
+    if (!firstPrompt) {
+      const prompt = userDisplayMessage(raw, id)?.blocks[0];
+      if (prompt?.kind === 'text') firstPrompt = prompt.text.replace(/\s+/g, ' ').slice(0, 72);
     }
   }
   if (!id || !projectPath) return null;
@@ -294,6 +303,16 @@ export async function findSessionTranscript(sessionId: string): Promise<string |
   return files.find(file => path.basename(file) === `${sessionId}.jsonl`) || null;
 }
 
+export function iterateSessionTextMessages(filePath: string, sessionId: string, signal: AbortSignal): AsyncGenerator<DisplayMessage> {
+  return iterateIndexedHistory(filePath, raw => {
+    if ((raw.sessionId && raw.sessionId !== sessionId) || raw.isSidechain === true || raw.parent_tool_use_id) return {};
+    const message = raw.message?.role === 'assistant'
+      ? assistantDisplayMessage(raw, sessionId, String(raw.uuid || ''), String(raw.timestamp || ''))
+      : userDisplayMessage(raw, sessionId);
+    return message ? { id: message.id } : {};
+  }, records => projectRecords(records, sessionId), signal);
+}
+
 export async function readSessionMessagesPage(filePath: string, sessionId: string, limit = 100, offset = 0, before?: string): Promise<{
   messages: DisplayMessage[];
   total: number;
@@ -328,6 +347,7 @@ export async function readPromptHistory(restorableIds: Set<string>, excludedIds:
       hiddenIds.add(raw.sessionId);
       continue;
     }
+    if (isTaskNotification({ ...raw, message: { role: 'user', content: raw.display } })) continue;
     const existing = sessions.get(raw.sessionId);
     const title = existing?.title || cleanUserText(String(raw.display || '')).replace(/\s+/g, ' ').slice(0, 100);
     sessions.set(raw.sessionId, {

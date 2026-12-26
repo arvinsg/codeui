@@ -1,7 +1,32 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { RunRegistry } from '../run-registry.js';
 
 describe('RunRegistry', () => {
+  it('keeps idle warnings in snapshots and replay without inventing activity or chat messages', () => {
+    vi.useFakeTimers();
+    try {
+      const registry = new RunRegistry();
+      const run = registry.start('quiet');
+      const lastActivity = run.lastActivity;
+      vi.advanceTimersByTime(15 * 60_000);
+      registry.warnIfIdle(run);
+      registry.warnIfIdle(run);
+      expect(registry.snapshot('quiet')).toMatchObject({ isRunning: true, idleWarning: true });
+      expect(registry.replay('quiet', 0).events).toHaveLength(1);
+      expect(run.lastActivity).toBe(lastActivity);
+      expect(run.messages).toEqual([]);
+      registry.recordActivity(run);
+      expect(registry.snapshot('quiet')?.idleWarning).toBe(false);
+      expect(run.events.map(event => event.payload)).toEqual([{ idle: true }, { idle: false }]);
+      registry.finish(run, true);
+      registry.warnIfIdle(run);
+      registry.recordActivity(run);
+      expect(run.events).toHaveLength(3);
+      expect(registry.snapshot('quiet')).toMatchObject({ isRunning: false, idleWarning: false, endReason: 'completed' });
+      registry.forget('quiet');
+    } finally { vi.useRealTimers(); }
+  });
+
   it('exposes explicit stops in the event and short-lived snapshot without marking tools successful', () => {
     const registry = new RunRegistry();
     const run = registry.start('stopped');
@@ -9,7 +34,7 @@ describe('RunRegistry', () => {
     run.aborted = true;
     registry.finish(run, true);
     expect(run.events.at(-1)).toMatchObject({ type: 'run.finished', payload: { stopped: true } });
-    expect(registry.snapshot('stopped')).toMatchObject({ stopped: true, isRunning: false });
+    expect(registry.snapshot('stopped')).toMatchObject({ stopped: true, isRunning: false, success: false, endReason: 'user_stopped' });
     expect(run.messages[0].blocks[0]).toMatchObject({ status: 'stopped' });
   });
   it('limits concurrent tasks and releases capacity after completion', () => {
@@ -66,7 +91,7 @@ describe('RunRegistry', () => {
     const registry = new RunRegistry();
     const release = registry.reserveIdleSession('session-1');
     expect(registry.isBusy('session-1')).toBe(true);
-    expect(() => registry.start('session-1')).toThrow('Fork 或删除');
+    expect(() => registry.start('session-1')).toThrow('导出、创建分支或删除');
     expect(() => registry.reserveIdleSession('session-1')).toThrow('处理中');
     release();
     const run = registry.start('session-1');

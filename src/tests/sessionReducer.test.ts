@@ -6,6 +6,27 @@ const event = (type: string, seq: number, payload: unknown, runId = 'run-1'): Ru
 const loaded = () => sessionReducer({}, { type: 'history', sessionId: 'session-1', messages: [], run: null });
 
 describe('session event reconciliation', () => {
+  it('restores idle warnings after reconnect and clears them on activity or completion without adding messages', () => {
+    let state = sessionReducer(loaded(), { type: 'history', sessionId: 'session-1', messages: [], run: { runId: 'run-1', isRunning: true, idleWarning: true, lastSeq: 3 } });
+    expect(state['session-1']).toMatchObject({ running: true, idleWarning: true, messages: [], runError: null });
+    state = sessionReducer(state, { type: 'event', event: event('run.idle', 4, { idle: false }) });
+    expect(state['session-1'].idleWarning).toBe(false);
+    state = sessionReducer(state, { type: 'event', event: event('run.idle', 5, { idle: true }) });
+    expect(state['session-1'].idleWarning).toBe(true);
+    state = sessionReducer(state, { type: 'event', event: event('run.finished', 6, { success: false, stopped: true, endReason: 'server_shutdown' }) });
+    expect(state['session-1']).toMatchObject({ running: false, idleWarning: false, runOutcome: 'stopped', runEndReason: 'server_shutdown', messages: [] });
+    state = sessionReducer(state, { type: 'event', event: event('run.idle', 7, { idle: true }) });
+    expect(state['session-1'].idleWarning).toBe(false);
+    state = sessionReducer(state, { type: 'subscription', sessionId: 'session-1', run: { runId: 'run-1', isRunning: false, success: false, stopped: true, endReason: 'server_shutdown', lastSeq: 7 } });
+    expect(state['session-1'].runOutcome).toBe('stopped');
+    state = sessionReducer(state, { type: 'event', event: event('run.started', 1, { profile: 'model', effort: 'default' }, 'next') });
+    expect(state['session-1'].runEndReason).toBeUndefined();
+    expect(state['session-1'].idleWarning).toBe(false);
+    state = sessionReducer(state, { type: 'event', event: event('run.idle', 2, { idle: true }, 'next') });
+    state = sessionReducer(state, { type: 'subscription', sessionId: 'session-1', run: null });
+    expect(state['session-1'].idleWarning).toBe(false);
+  });
+
   it('coalesces deltas into one block and replaces it with the complete message', () => {
     let state = loaded();
     state = sessionReducer(state, { type: 'event', event: event('message.start', 1, { message: { id: 'msg-1', sessionId: 'session-1', role: 'assistant', blocks: [] } }) });

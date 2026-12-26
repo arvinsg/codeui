@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readIndexedHistory } from '../history-index.js';
+import { iterateIndexedHistory, readIndexedHistory } from '../history-index.js';
 import { readSessionMessagesPage } from '../transcript.js';
 
 const directories: string[] = [];
@@ -16,6 +16,20 @@ function historyFile(lines: unknown[]) {
 }
 
 describe('bounded history indexes', () => {
+  it('streams one logical message at a time and refuses changes or cancellation mid-export', async () => {
+    const file = historyFile(Array.from({ length: 501 }, (_, index) => ({ id: `message-${index}`, text: '正文' })));
+    const project = vi.fn(records => records as Array<{ id: string }>);
+    const controller = new AbortController();
+    const messages = iterateIndexedHistory(file, raw => ({ id: raw.id }), project, controller.signal);
+    expect((await messages.next()).value).toEqual({ id: 'message-0', text: '正文' });
+    expect(project.mock.calls[0][0]).toHaveLength(1);
+    fs.appendFileSync(file, JSON.stringify({ id: 'late' }) + '\n');
+    await expect(messages.next()).rejects.toThrow('发生变化');
+    const aborted = iterateIndexedHistory(file, raw => ({ id: raw.id }), project, controller.signal);
+    await aborted.next();
+    controller.abort();
+    await expect(aborted.next()).rejects.toThrow();
+  });
   it('projects only the requested page, reuses offsets and invalidates after append or replacement', async () => {
     const file = historyFile(Array.from({ length: 500 }, (_, index) => ({ id: `message-${index}`, text: '中文🦊'.repeat(50) })));
     const identify = vi.fn(raw => ({ id: raw.id }));

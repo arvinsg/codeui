@@ -8,12 +8,14 @@ import { DAILY_AGENT, DAILY_TOOL_ERROR, prepareDailyAntigravity } from './antigr
 import { slashCommandName } from '../shared/prompt-input.js';
 import { assertCommandAvailable, commandCatalog, commandCatalogKey, normalizeCommands } from './command-catalog.js';
 import { startGeminiBridge } from './gemini-bridge.js';
+import { gatewayConnections, gatewayWireProtocol } from '../shared/gateway-connection.js';
 import type { PreparedProfile } from './configuration.js';
 import type { SessionRecord, AppStore } from './store.js';
 import type { RunRegistry, ChatRun } from './run-registry.js';
 import type { AgentCheck, AgentSettings, DisplayBlock, PermissionMode, ToolBlock } from '../shared/types.js';
 
 export function checkAdminGateway(profile: PreparedProfile, files = [path.join(homedir(), '.gemini/config/admin_settings.json'), '/Library/Application Support/Antigravity/admin_settings.json', '/etc/antigravity/admin_settings.json']): void {
+  const protocol = gatewayWireProtocol(profile.connection);
   for (const file of files) {
     if (!fs.existsSync(file)) continue;
     let policy: AcpObject;
@@ -21,8 +23,8 @@ export function checkAdminGateway(profile: PreparedProfile, files = [path.join(h
     const gateway = policy.gateway;
     if (!gateway) continue;
     const conflictingAddress = gateway.url && (profile.connection === 'openai' || gateway.url.replace(/\/$/, '') !== profile.env.AGY_LLM_GATEWAY_URL?.replace(/\/$/, ''));
-    if (gateway.enabled === false || (gateway.wireProtocol && gateway.wireProtocol !== 'genai') || conflictingAddress) throw new Error('Antigravity 管理员网关策略与此配置冲突。ACP 需要 genai；管理员策略优先于环境变量，Arvin 不会覆盖它，请由管理员对齐网关策略');
-    if (gateway.apiKey && gateway.apiKey !== profile.env.AGY_LLM_GATEWAY_API_KEY) throw new Error('Antigravity 管理员网关密钥覆盖了此模型配置，请在服务端对齐策略');
+    if (gateway.enabled === false || (gateway.wireProtocol && gateway.wireProtocol !== protocol) || conflictingAddress) throw new Error(`Antigravity 管理员网关策略与此配置冲突。当前连接方式需要 ${protocol}；管理员策略优先于环境变量，Arvin 不会覆盖它，请由管理员对齐网关策略`);
+    if (gateway.apiKey && (profile.connection === 'openai' || gateway.apiKey !== profile.env.AGY_LLM_GATEWAY_API_KEY)) throw new Error('Antigravity 管理员网关密钥覆盖了此模型配置，请在服务端对齐策略');
   }
 }
 
@@ -32,7 +34,7 @@ export async function openAntigravity(profile: PreparedProfile, directory: strin
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   let client: AcpClient;
   const bridge = profile.connection === 'openai' ? await startGeminiBridge(profile.env.AGY_LLM_GATEWAY_URL!, profile.env.AGY_LLM_GATEWAY_API_KEY!, profile.env.AGY_LLM_GATEWAY_MODELS!, signal, () => { void client?.close(); }) : null;
-  const environment: NodeJS.ProcessEnv = { ...profile.env, AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai', AGY_ACP_ENABLE_GATEWAY_AUTH: 'true', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
+  const environment: NodeJS.ProcessEnv = { ...profile.env, AGY_LLM_GATEWAY_WIRE_PROTOCOL: gatewayWireProtocol(profile.connection), AGY_ACP_ENABLE_GATEWAY_AUTH: 'true', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
   if (bridge) { environment.AGY_LLM_GATEWAY_URL = bridge.url; environment.AGY_LLM_GATEWAY_API_KEY = bridge.credential; }
   const args = ['acp', '--stdio', '--gemini-dir', path.join(directory, 'native'), '--app-data-dir', 'antigravity-cli', '--disable-telemetry', '--include-default-customizations=false'];
   if (daily) args.push('--agent', DAILY_AGENT);
@@ -51,7 +53,7 @@ export async function openAntigravity(profile: PreparedProfile, directory: strin
 
 async function configureSession(client: AcpClient, response: AcpObject, sessionId: string, model: string, permission: PermissionMode) {
   const models = response.models?.availableModels;
-  if (!Array.isArray(models) || !models.some(entry => entry.modelId === model)) throw new Error('Antigravity 未提供配置中的模型 ID，请检查网关模型列表和管理员策略；未自动选择其他模型');
+  if (!Array.isArray(models) || !models.some(entry => entry.modelId === model)) throw new Error(`Antigravity 未提供配置中的模型 ID（${model}）。CLI 可选 ID 必须与网关调用 ID 一致，请检查 CLI 模型目录、网关连接方式和管理员策略；未自动选择其他模型`);
   await client.call('session/set_model', { sessionId, modelId: model });
   const mode = permission === 'acceptEdits' ? 'accept-edits' : permission === 'plan' ? 'plan' : 'default';
   if (!response.modes?.availableModes?.some((entry: AcpObject) => entry.id === mode)) throw new Error('当前 Antigravity 不支持所选权限模式');
@@ -71,7 +73,7 @@ export async function checkAntigravity(profile: PreparedProfile): Promise<AgentC
     const response = await agent.client.call('session/new', { cwd: directory, mcpServers: [] });
     if (typeof response.sessionId !== 'string') throw new Error('Antigravity 未创建有效会话');
     await configureSession(agent.client, response, response.sessionId, profile.env.AGY_LLM_GATEWAY_MODELS!, 'default');
-    return { version: String(agent.initialization.agentInfo?.version || 'unknown'), loadSession: agent.initialization.agentCapabilities?.loadSession === true, model: profile.env.AGY_LLM_GATEWAY_MODELS!, modes: response.modes.availableModes.map((entry: AcpObject) => String(entry.id)), message: 'CLI、ACP 和模型选择检查通过；未发送模型请求，实际网关与工具调用仍需首轮验证' };
+    return { version: String(agent.initialization.agentInfo?.version || 'unknown'), loadSession: agent.initialization.agentCapabilities?.loadSession === true, model: profile.env.AGY_LLM_GATEWAY_MODELS!, modes: response.modes.availableModes.map((entry: AcpObject) => String(entry.id)), message: `${gatewayConnections[profile.connection].label}：CLI、ACP 和模型选择检查通过；未发送模型请求，实际网关与工具调用仍需首轮验证` };
   } finally { clearTimeout(timer); await agent?.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
@@ -127,7 +129,7 @@ export async function runAntigravity(run: ChatRun, text: string, session: Sessio
   let replaying = false;
   let cliSessionId = session.cliSessionId;
   const daily = session.scope === 'daily';
-  const catalogKey = commandCatalogKey(session.projectId!, settings.profile, 'antigravity', settings.env);
+  const catalogKey = commandCatalogKey(session.projectId!, settings.profile, 'antigravity', settings.env, settings.connection);
   const discovered = new Map<string, unknown>();
   let commandsChanged = () => {};
   let dailyToolError = '';
@@ -136,6 +138,7 @@ export async function runAntigravity(run: ChatRun, text: string, session: Sessio
     run.userMessagePersisted = true;
     const cwd = daily ? prepareDailyAntigravity(history.directory) : session.projectPath;
     agent = await openAntigravity(settings, history.directory, cwd, settings.permissionMode, run.abortController.signal, params => {
+      registry.recordActivity(run);
       if (!daily && params.update?.sessionUpdate === 'available_commands_update' && typeof params.sessionId === 'string') {
         if (discovered.size < 4 || discovered.has(params.sessionId)) discovered.set(params.sessionId, params.update.availableCommands);
         if (params.sessionId === cliSessionId) {
@@ -151,6 +154,7 @@ export async function runAntigravity(run: ChatRun, text: string, session: Sessio
       }
       if (!replaying && params.sessionId === cliSessionId) projector.project(params.update || {});
     }, async (method, params) => {
+      registry.recordActivity(run);
       if (method !== 'session/request_permission' || params.sessionId !== cliSessionId || replaying) throw new Error('不支持的 Agent 客户端请求');
       if (daily) return { outcome: { outcome: 'cancelled' } };
       if (run.aborted) return { outcome: { outcome: 'cancelled' } };

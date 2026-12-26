@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
-import { readIndexedHistory } from './history-index.js';
+import { iterateIndexedHistory, readIndexedHistory } from './history-index.js';
 import type { DisplayMessage } from '../shared/types.js';
 
 export function agentDirectory(sessionId: string): string {
@@ -23,6 +23,12 @@ export class AgentHistory {
     if (fs.lstatSync(this.file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('Agent 记录不能为符号链接');
     const descriptor = fs.openSync(this.file, 'a', 0o600);
     try { fs.writeFileSync(descriptor, messages.map(message => JSON.stringify(message) + '\n').join('')); fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+  }
+  textMessages(signal: AbortSignal): AsyncGenerator<DisplayMessage> {
+    return iterateIndexedHistory(this.file, raw => {
+      if (typeof raw.id !== 'string' || !Array.isArray(raw.blocks) || !['user', 'assistant'].includes(raw.role)) throw new Error('Agent 聊天记录损坏，请检查服务端备份');
+      return { id: raw.id, replace: true };
+    }, records => records as DisplayMessage[], signal);
   }
   async page(limit: number, offset: number, before?: string) {
     if (fs.lstatSync(this.file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('Agent 记录不能为符号链接');

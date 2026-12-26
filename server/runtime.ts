@@ -14,9 +14,11 @@ import type { AgentSettings, ChatSendInput } from '../shared/types.js';
 import { slashCommandName } from '../shared/prompt-input.js';
 import { validatePromptReferences } from './project-files.js';
 import { assertCommandAvailable, commandCatalog, commandCatalogKey } from './command-catalog.js';
+import { CodexAgents } from './codex.js';
 
 export class AgentRuntime {
   private readonly activeTasks = new Map<string, Promise<void>>();
+  private readonly codex = new CodexAgents();
 
   constructor(
     private readonly store: AppStore,
@@ -65,13 +67,16 @@ export class AgentRuntime {
     return run;
   }
 
-  async abort(sessionId: string): Promise<boolean> {
+  async abort(sessionId: string, reason: 'user_stopped' | 'server_shutdown' = 'user_stopped'): Promise<boolean> {
     const run = this.runs.get(sessionId);
     if (!run?.isRunning) return false;
-    run.aborted = true;
-    this.runs.cancelPending(run, '用户停止了当前任务');
-    run.abortController.abort();
-    run.query?.close?.();
+    if (!run.aborted) {
+      run.aborted = true;
+      run.endReason = reason;
+      this.runs.cancelPending(run, reason === 'server_shutdown' ? '服务关闭，当前任务已停止' : '用户停止了当前任务');
+      run.abortController.abort();
+      run.query?.close?.();
+    }
     await this.activeTasks.get(sessionId);
     return true;
   }
@@ -81,20 +86,22 @@ export class AgentRuntime {
   }
 
   async shutdown(): Promise<void> {
-    await Promise.allSettled([...this.activeTasks.keys()].map(sessionId => this.abort(sessionId)));
+    await Promise.allSettled([...this.activeTasks.keys()].map(sessionId => this.abort(sessionId, 'server_shutdown')));
+    await this.codex.shutdown();
   }
+
+  async releaseSession(sessionId: string): Promise<void> { await this.codex.release(sessionId); }
 
   private async runQuery(run: ChatRun, input: ChatSendInput & AgentSettings & Omit<PreparedProfile, 'env'>, text: string, session: SessionRecord, environment: NodeJS.ProcessEnv): Promise<void> {
     let resultError = '';
-    const idleTimer = setInterval(() => {
-      if (run.pending.size || Date.now() - run.lastActivity < 15 * 60_000) return;
-      resultError = '任务连续 15 分钟没有响应，已停止本轮；可以检查连接后继续会话';
-      run.abortController.abort();
-      run.query?.close?.();
-    }, 30_000);
+    const idleTimer = setInterval(() => this.runs.warnIfIdle(run), 30_000);
     idleTimer.unref();
     try {
       if (run.aborted) return;
+      if (input.engine === 'codex') {
+        await this.codex.run(run, text, session, { ...input, env: environment }, this.store, this.runs);
+        return;
+      }
       if (input.engine === 'antigravity') {
         await runAntigravity(run, text, session, { ...input, env: environment }, this.store, this.runs);
         return;
@@ -141,6 +148,7 @@ export class AgentRuntime {
         yield {
           type: 'user',
           uuid: run.runId as SDKUserMessage['uuid'],
+          origin: { kind: 'human' },
           message: { role: 'user' as const, content: text },
           parent_tool_use_id: null,
           timestamp: new Date().toISOString(),
@@ -155,8 +163,10 @@ export class AgentRuntime {
       } finally { releasePrompt(); }
       const projector = new StreamProjector(this.runs, run);
       let boundSignature = '';
+      let receivedResult = false;
       for await (const message of instance) {
         if (run.aborted) break;
+        this.runs.recordActivity(run);
         const raw = message as SDKMessage & { session_id?: string; model?: string };
         if (!daily && raw.type === 'system' && raw.subtype === 'commands_changed') commandCatalog.update(catalogKey, raw.commands);
         const signature = raw.session_id ? `${raw.session_id}:${raw.model || ''}` : '';
@@ -164,13 +174,21 @@ export class AgentRuntime {
           boundSignature = signature;
           this.runs.emit(run, 'session.bound', { cliSessionId: raw.session_id, model: raw.model });
         }
-        if (raw.type === 'result' && raw.is_error) {
-          resultError = 'errors' in raw && Array.isArray(raw.errors) ? raw.errors.join('\n') : `Claude 执行失败：${raw.subtype}`;
+        if (raw.type === 'result') {
+          receivedResult = true;
+          if (raw.is_error || raw.subtype !== 'success') {
+            const details = 'errors' in raw && Array.isArray(raw.errors) ? raw.errors.join('\n').trim() : '';
+            resultError ||= details || `Claude 执行失败：${raw.subtype}`;
+          }
         }
         if (commandName && raw.type === 'result' && !raw.is_error && 'result' in raw && raw.result && !run.messages.some(message => message.role === 'assistant' && message.blocks.some(block => block.kind === 'text' && block.text))) {
           projector.project({ type: 'system', subtype: 'local_command_output', uuid: `${run.runId}:command-result`, session_id: session.id, content: raw.result } as SDKMessage);
         }
         projector.project(message);
+      }
+      if (!run.aborted && !receivedResult) {
+        run.endReason = 'agent_exited';
+        throw new Error('Claude CLI 连接已结束，但未收到最终执行结果；本轮未确认完成，未自动重试');
       }
     } catch (error) {
       resultError ||= error instanceof Error ? error.message : String(error);
@@ -184,11 +202,12 @@ export class AgentRuntime {
         resultError ||= error instanceof Error ? error.message : String(error);
       }
       run.query = null;
-      if (input.engine === 'antigravity') {
+      if (input.engine === 'antigravity' || input.engine === 'codex') {
         try { new AgentHistory(session.id).append(run.messages.filter(message => message.role !== 'user' || !run.userMessagePersisted).map(message => ({ ...message, blocks: message.blocks.map(block => block.kind === 'tool' && block.status === 'running' ? { ...block, status: run.aborted ? 'stopped' : resultError ? 'error' : 'complete' } : block) }))); }
         catch { resultError = '无法保存 Agent 聊天记录，请检查数据目录权限和磁盘空间'; }
       }
       this.runs.finish(run, run.aborted || !resultError, run.aborted ? undefined : resultError || undefined);
+      console.info('[agent run finished]', JSON.stringify({ endedAt: new Date().toISOString(), sessionId: run.sessionId, runId: run.runId, engine: input.engine, endReason: run.endReason, success: run.success }));
     }
   }
 

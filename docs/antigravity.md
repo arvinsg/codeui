@@ -2,12 +2,15 @@
 
 ## 使用方式
 
-在「工作台设置 → 模型配置 → 添加模型」选择 **Antigravity · Gemini Agent**，填写网关地址、API Key、一个模型 ID，然后设置 **启用内置 Gemini 转换** 开关。已有模型在同页点击「编辑」即可修改，模型列表会显示开关状态：
+在「工作台设置 → 模型配置 → 添加模型」选择 **Antigravity · Gemini Agent**，填写网关地址、API Key、一个模型 ID，再选择 **连接方式**。已有模型在同页点击「编辑」即可修改，模型列表会显示实际连接方式：
 
-- **关闭**（`connection: "genai"`）：直接连接支持 Gemini `generateContent` / `streamGenerateContent` 的企业网关，不启动转换服务。
-- **开启**（`connection: "openai"`）：适用于只有 OpenAI 兼容接口的网关。后台为本次 Agent 启动私有的 Gemini → Chat Completions 转换服务，任务结束后回收。只改变该 `agy` 子进程的地址和凭据，不改系统代理或其他模型。保存后下一轮生效，运行中的任务不受影响。
+- **OpenAI 兼容直连**（`connection: "openai-direct"`，新建 Antigravity 配置的默认值）：由 `agy` 自己使用 `openai` 网关协议，直接连接上游。网关地址、密钥、模型 ID 原样传给本次 CLI 子进程，不启动本地转换服务；可以使用网关提供的 Gemini 模型，并不限定为 GPT 模型。
+- **Gemini 原生直连**（`connection: "genai"`）：使用 `genai` 协议连接支持 `generateContent` / `streamGenerateContent` 的企业网关，不启动转换服务。
+- **内置兼容转换（旧方式）**（`connection: "openai"`）：保留旧方案，`agy` 使用 `genai` 连接私有的 Gemini → Chat Completions 转换服务，任务结束后回收。仅此方式会把子进程地址和凭据替换为本地临时值。
 
-开关直接保存为已有的 `connection` 字段，不增加第二份代理配置。已有配置不迁移、不改变默认状态；新建配置默认关闭，OpenAI 兼容网关需手动开启。
+三种方式都只作用于本次 Agent，不改变系统代理或其他模型。保存后下一轮生效，运行中的任务继续使用原配置。连接方式变化会隔离技能列表缓存，避免复用旧模式的能力信息。
+
+仍只保存一份 `connection`，不增加端口或代理配置。已有 `openai` 配置仍表示旧转换，缺少 `connection` 的旧配置仍表示 `genai`；读取、升级或普通编辑不会把它们自动迁移为直连。切换旧模型时需明确选择新方式并确认上下文传输提示。原生会话加载失败不会自动重建或删除历史，可恢复原方式或新建会话。
 
 ### 日常使用 Gemini
 
@@ -21,7 +24,7 @@
 {
   "name": "Gemini · 公司网关",
   "engine": "antigravity",
-  "connection": "openai",
+  "connection": "openai-direct",
   "env": {
     "AGY_LLM_GATEWAY_URL": "https://gateway.example.com/api/gateway",
     "AGY_LLM_GATEWAY_API_KEY": "replace-with-your-gateway-key",
@@ -30,9 +33,11 @@
 }
 ```
 
-地址一般填写网关根路径。OpenAI 模式将请求发送到 `<地址>/v1/chat/completions`；如果地址已以 `/v1` 或 `/chat/completions` 结尾，不重复追加。远端地址必须使用 HTTPS；HTTP 仅允许 loopback。Gemini 原生模式的路径由 `agy` 追加。密钥不回显、不放入 URL，也不作为命令行参数传递。
+直连地址填写 CLI 需要的网关根路径。例如，某些网关的 OpenAI 入口基址以 `/api/gateway` 结尾，由 `agy` 拼接请求路径，对应的 Gemini 原生入口则以 `/api/gateway/gemini` 结尾。地址正确不代表 CLI 能选择对应 endpoint，参见下方的实测限制。选择连接方式不会自动修改 URL，请按网关文档核对。
 
-以后换模型只需修改模型 ID，或者另建一份模型配置。不要把多个 ID 填在一个字段里，不需要端口配置、Python 脚本、模型映射表或全局代理开关。旧 Claude 配置无需修改。
+仅旧转换模式由 Arvin 处理路径：发送到 `<地址>/v1/chat/completions`，地址已以 `/v1` 或 `/chat/completions` 结尾时不重复追加。远端地址必须使用 HTTPS；HTTP 仅允许 loopback。密钥不回显、不放入 URL，也不作为命令行参数传递。
+
+以后可修改模型 ID，或者另建一份模型配置；CLI 必须实际提供该模型，不会因网关中存在同名模型就自动跳过校验。模型未注册时会显示缺失的 ID，提示检查 CLI 模型目录和管理员策略，不会选择其他模型。不要把多个 ID 填在一个字段里，不需要端口配置、Python 脚本或全局代理开关。旧 Claude 配置无需修改。
 
 默认从 PATH 查找 `agy`。若服务进程无法找到它，可在服务启动环境中设置 `AGY_CLI_PATH=/absolute/path/to/agy`，然后重启后端。远程部署时，这个 CLI 必须安装在运行后端的远端机器上。
 
@@ -42,15 +47,27 @@
 
 **检查通过不等于已验证公司网关推理可用。**首次真实执行还需检查上游认证、SSE、工具参数、签名和模型能力。建议先在无敏感文件的测试项目发送只读任务，再验证权限审批、拒绝、停止及第二轮续聊。不要用完全访问代替权限链路验证。
 
-自动化回归使用隔离的模拟 ACP 子进程和本地 HTTP 网关，不需要真实凭据，也不调用外部模型。2026 年 11 月 29 日，在用户授权调整本机网关配置后，已使用真实 `agy 1.5.19` 和公司 Gemini 模型验证：读取隔离目录中的随机标记文件、展示实际工具事件、关闭 CLI 后加载同一原生会话续聊、保存四条聊天记录，以及真实工具签名的协议往返。验证没有向模型提供用户项目文件。这不代表所有网关、模型及工具均已验证，具体运行时仍再次校验能力。
+自动化回归使用隔离的模拟 ACP 子进程和本地 HTTP 网关，不需要真实凭据，也不调用外部模型。旧内置转换模式下，使用 `agy 1.5.19` 和 Gemini 模型验证了读取隔离目录中的随机标记文件、展示实际工具事件、关闭 CLI 后加载同一原生会话续聊、保存四条聊天记录，以及真实工具签名的协议往返。验证没有向模型提供用户项目文件。具体运行时仍会再次校验网关、模型及工具能力。
+
+### 网关 endpoint 的直连限制
+
+在隔离测试中，`agy 1.5.19` 和 `1.5.25` 通过 OpenAI 协议直连网关时遇到了模型目录兼容问题。
+
+- CLI 收到了正确的 OpenAI 协议、网关基址和 `ep-...` 模型环境变量，但 ACP 加载网关模型目录后，可选列表不包含该 endpoint ID。直接发送 `session/set_model` 也被 CLI 拒绝，不只是 Arvin 的前置校验。
+- CLI 可以选择网关 `/v1/models` 返回的公开模型名称，但实际推理返回 HTTP 400 `endpoint_not_found`，因此不能用公开名称替代 endpoint ID。
+- Arvin 不调用模型发现接口来补全表单，但 CLI 自身仍可能发现模型；一轮偶发成功或「检查通过」不能证明持续可用。
+
+遇到这种情况时可保留旧转换配置。要关闭转换，需要 CLI 在 ACP 中稳定保留静态 endpoint，或网关的模型目录返回真正可调用的 ID，再验证问答、续聊、工具和停止。Arvin 不自动改用其他模型、伪造 CLI 能力或添加隐藏代理。
 
 ## 管理员配置优先级
 
-ACP 需要 `genai` 网关协议，即便 Arvin 的上游选择 OpenAI，`agy` 面向内置转换服务的一侧仍然是 Gemini 协议。
+ACP 可以使用 `openai` 或 `genai` 网关协议。Arvin 根据连接方式设置 `AGY_LLM_GATEWAY_WIRE_PROTOCOL`：OpenAI 直连为 `openai`，Gemini 原生和旧转换为 `genai`。旧版本文档中「ACP 必须使用 genai」的描述不准确，那是此前 Arvin 的实现限制。
 
 管理员设置可能覆盖子进程环境变量。Arvin 会只读检查已知位置的 `admin_settings.json`：用户的 `.gemini/config/`、macOS 的 `/Library/Application Support/Antigravity/` 和 Linux 的 `/etc/antigravity/`。
 
-如果管理员强制 `openai`、禁止网关，或强制的地址/密钥与本次配置冲突，检查和发送会明确失败，不会忽略策略、偷偷修改文件或退回其他模型。请让管理员对齐政策：使用兼容的原生 Gemini 企业网关，或明确允许按进程配置的本机适配地址。Arvin 不提供绕过管理员策略的开关。
+如果管理员禁止网关，或强制的协议、地址、密钥与实际连接方式冲突，检查和发送会明确失败，不会忽略策略、偷偷修改文件或退回其他模型。与 OpenAI 直连一致的 `openai` 策略可以正常使用，不再一律拒绝。旧转换使用临时地址和临时密钥，因此不能与全局固定的网关地址或密钥共用。Arvin 不提供绕过管理员策略的开关。
+
+是否支持工具还取决于 CLI 的模型能力配置。若模型在管理员目录中禁用了工具，或使用了不合适的工具格式，普通对话成功不代表项目 Agent 已能编辑文件。应先在隔离目录验证；Arvin 不自动修改用户或系统管理员文件来解锁能力。
 
 部署环境若还使用其他管理员配置位置，CLI 仍可能自行覆盖设置；模型 ID 校验会拒绝未知模型，但这不是对所有企业配置优先级的通用检测器。首次部署应由管理员核对有效网关。
 
@@ -79,6 +96,8 @@ ACP 需要 `genai` 网关协议，即便 Arvin 的上游选择 OpenAI，`agy` �
 这是一个有边界的适配器，不是 Gemini API 的完整模拟：图像/音频、Gemini 内置搜索/代码执行、特定安全策略、自定义 thinkingBudget、topK 等不支持的内容会明确拒绝，应改用原生连接。并非所有 OpenAI 兼容服务都支持 Gemini 思考模型的扩展字段；公司网关的真实兼容性必须单独验证。
 
 ### 原生 Google 搜索限制与恢复
+
+本节的工具隐藏与转换限制仅适用于旧 `openai` 兼容转换，不会套用到 `openai-direct`。OpenAI 直连不经过 Arvin 的请求转换或工具过滤，但这不保证 Google 原生搜索等专有能力已经可用；需要由 CLI 与网关共同支持并实际验证。项目输入区会区分旧转换限制与直连的待验证能力，日常会话仍保持无工具。
 
 Antigravity 的 `search_web` 会再发起带 `googleSearch` 的 Gemini 原生请求，它不是普通函数工具调用，也不能仅删掉 `googleSearch` 后让模型凭记忆代答。兼容模式不向上游模型声明这个不可执行的原生搜索函数，并补充明确的能力说明；已有工具调用历史与其他函数工具不删除。模型配置页与项目输入区显示此限制，Claude 和 Gemini 原生连接不受影响。
 

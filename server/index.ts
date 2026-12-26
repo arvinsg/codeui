@@ -10,10 +10,12 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { config, isAllowedHost, isAllowedOrigin } from './config.js';
 import { AuthService } from './auth.js';
 import { installAuthentication } from './auth-http.js';
+import { installSessionExport } from './session-export.js';
 import { ConfigurationStore } from './configuration.js';
 import { acquireDataLock } from './data-lock.js';
 import { AgentRuntime } from './runtime.js';
 import { checkAntigravity } from './antigravity.js';
+import { checkCodex } from './codex.js';
 import { agentDirectory, AgentHistory } from './agent-history.js';
 import { RunRegistry } from './run-registry.js';
 import { AppStore, type SessionRecord } from './store.js';
@@ -67,6 +69,7 @@ app.use('/api', (req, res, next) => {
   next();
 });
 installAuthentication(app, auth, Boolean(config.publicOrigin), closeUnauthorizedSockets, config.instance);
+installSessionExport(app, store, runs);
 app.use(express.json({ limit: '1mb' }));
 
 const toSessionSummary = (session: SessionRecord) => configuration.summary(session);
@@ -79,8 +82,8 @@ function synchronizeSessions(): Promise<number> {
 
 app.get('/api/health', async (_req, res, next) => {
   try {
-    const { stdout } = await execFileAsync(config.cliPath, ['--version'], { timeout: 5000 });
-    res.json({ ok: true, claudeVersion: stdout.trim(), host: config.host });
+    const versions = await Promise.all([config.cliPath, config.agyPath, config.codexPath].map(command => execFileAsync(command, ['--version'], { timeout: 5000 }).then(result => result.stdout.trim(), () => null)));
+    res.json({ ok: true, claudeVersion: versions[0], antigravityVersion: versions[1], codexVersion: versions[2], host: config.host });
   } catch (error) {
     next(error);
   }
@@ -99,7 +102,7 @@ let agentCheckRunning = false;
 app.post('/api/profiles/:name/check', async (req, res, next) => {
   if (agentCheckRunning) { res.status(409).json({ error: '正在检查 Agent 连接，请稍候' }); return; }
   agentCheckRunning = true;
-  try { res.json(await checkAntigravity(configuration.prepare(req.params.name))); }
+  try { const profile = configuration.prepare(req.params.name); res.json(await (profile.engine === 'codex' ? checkCodex(profile) : checkAntigravity(profile))); }
   catch (error) { next(error); }
   finally { agentCheckRunning = false; }
 });
@@ -165,7 +168,7 @@ app.patch('/api/projects/:projectId', (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-app.delete('/api/projects/:projectId', (req, res, next) => {
+app.delete('/api/projects/:projectId', async (req, res, next) => {
   try {
     const project = store.getProject(req.params.projectId);
     if (!project) { res.status(404).json({ error: '项目不存在或已移除' }); return; }
@@ -173,7 +176,9 @@ app.delete('/api/projects/:projectId', (req, res, next) => {
       res.status(409).json({ error: '项目中仍有任务运行或会话处理中，请先停止任务再移除项目' });
       return;
     }
+    const sessions = store.listSessions(project.id);
     store.archiveProject(project.id);
+    await Promise.all(sessions.map(session => runtime.releaseSession(session.id)));
     res.json({ ok: true });
   } catch (error) { next(error); }
 });
@@ -198,7 +203,7 @@ app.get('/api/projects/:projectId/commands', async (req, res, next) => {
     if (!project) { res.status(404).json({ error: '项目不存在或已移除' }); return; }
     if (typeof req.query.profile !== 'string') throw new Error('请选择模型');
     const profile = configuration.prepare(req.query.profile);
-    res.json(await commandCatalog.load(commandCatalogKey(project.id, req.query.profile, profile.engine, profile.env), signal => discoverCommands(project.path, profile, signal)));
+    res.json(await commandCatalog.load(commandCatalogKey(project.id, req.query.profile, profile.engine, profile.env, profile.connection), signal => discoverCommands(project.path, profile, signal)));
   } catch (error) { next(error); }
 });
 
@@ -239,7 +244,7 @@ app.get('/api/sessions/:sessionId/messages', async (req, res, next) => {
     const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
     const limit = Math.min(200, Math.max(20, Math.floor(Number(req.query.limit) || 100)));
     const before = typeof req.query.before === 'string' ? req.query.before : undefined;
-    const page = session.engine === 'antigravity' ? await new AgentHistory(session.id).page(limit, offset, before) : session.jsonlPath && fs.existsSync(session.jsonlPath)
+    const page = session.engine === 'antigravity' || session.engine === 'codex' ? await new AgentHistory(session.id).page(limit, offset, before) : session.jsonlPath && fs.existsSync(session.jsonlPath)
       ? await readSessionMessagesPage(session.jsonlPath, session.id, limit, offset, before)
       : { messages: [], total: 0, hasMore: false, offset: 0 };
     res.json({ ...page, run: runs.snapshot(session.id) });
@@ -277,6 +282,7 @@ app.post('/api/sessions/:sessionId/fork', async (req, res, next) => {
       return;
     }
     if (source.engine === 'antigravity') { res.status(409).json({ error: 'Antigravity 暂不支持原生会话分支，请新建对话；不会伪造上下文' }); return; }
+    if (source.engine === 'codex') { res.status(409).json({ error: 'Codex 暂不支持在 WebUI 创建原生会话分支，请新建对话' }); return; }
     if (runs.isBusy(source.id)) {
       res.status(409).json({ error: '当前会话正在运行或处理中，请稍后再 Fork' });
       return;
@@ -315,7 +321,8 @@ app.delete('/api/sessions/:sessionId', async (req, res, next) => {
     }
     release = runs.reserveIdleSession(sessionId);
     const session = store.getSession(sessionId);
-    if (session?.engine === 'antigravity') await fs.promises.rm(agentDirectory(sessionId), { recursive: true, force: true });
+    await runtime.releaseSession(sessionId);
+    if (session?.engine === 'antigravity' || session?.engine === 'codex') await fs.promises.rm(agentDirectory(sessionId), { recursive: true, force: true });
     if (session?.jsonlPath) {
       const root = path.resolve(config.claudeConfigDir, 'projects');
       const transcriptPath = path.resolve(session.jsonlPath);

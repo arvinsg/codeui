@@ -11,8 +11,9 @@ export type ConfigurationData = { version: 1; profiles: StoredProfile[]; default
 const BASE: AgentSettings = { profile: '', effort: 'default', permissionMode: 'default' };
 export const ENV_KEYS = new Set(['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL', 'API_TIMEOUT_MS', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY']);
 export const AGY_ENV_KEYS = new Set(['AGY_LLM_GATEWAY_URL', 'AGY_LLM_GATEWAY_API_KEY', 'AGY_LLM_GATEWAY_MODELS']);
-const ALL_ENV_KEYS = new Set([...ENV_KEYS, ...AGY_ENV_KEYS]);
-const SAFE_VALUES = new Set(['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL', 'API_TIMEOUT_MS', 'AGY_LLM_GATEWAY_MODELS']);
+export const CODEX_ENV_KEYS = new Set(['CODEX_MODEL', 'OPENAI_BASE_URL', 'OPENAI_API_KEY']);
+const ALL_ENV_KEYS = new Set([...ENV_KEYS, ...AGY_ENV_KEYS, ...CODEX_ENV_KEYS]);
+const SAFE_VALUES = new Set(['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL', 'API_TIMEOUT_MS', 'AGY_LLM_GATEWAY_MODELS', 'CODEX_MODEL']);
 const publicEnvironment = (env: Environment): EnvironmentField[] => Object.entries(env).map(([key, value]) => ({ key, unset: value === null, secret: !SAFE_VALUES.has(key), ...((value !== null && SAFE_VALUES.has(key)) ? { value } : {}) }));
 const profileName = (value: unknown): string => {
   if (typeof value !== 'string' || !value.trim() || value.length > 80 || /[\x00-\x1f]/.test(value)) throw new Error('模型名称无效');
@@ -26,7 +27,7 @@ const mergeEnvironment = (current: Environment, patch: unknown, removeKeys: unkn
   for (const [key, value] of Object.entries(patch || {})) {
     if (!ALL_ENV_KEYS.has(key)) throw new Error(`不支持的环境变量：${key}`);
     if (value !== null && (typeof value !== 'string' || value.length > 8000 || /[\x00\r\n]/.test(value))) throw new Error(`变量 ${key} 的值无效`);
-    if ((key === 'ANTHROPIC_BASE_URL' || key === 'AGY_LLM_GATEWAY_URL') && value) {
+    if (['ANTHROPIC_BASE_URL', 'AGY_LLM_GATEWAY_URL', 'OPENAI_BASE_URL'].includes(key) && value) {
       let url: URL;
       try { url = new URL(value); } catch { throw new Error('服务地址必须为完整 HTTP(S) URL'); }
       if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('服务地址不允许凭证、查询参数或非 HTTP(S) 协议');
@@ -38,15 +39,26 @@ const mergeEnvironment = (current: Environment, patch: unknown, removeKeys: unkn
 };
 function validateProfile(profile: StoredProfile): void {
   const engine = profile.engine ?? 'claude';
-  if (!['claude', 'antigravity'].includes(engine)) throw new Error('执行引擎无效');
-  const keys = engine === 'claude' ? ENV_KEYS : AGY_ENV_KEYS;
+  if (!['claude', 'antigravity', 'codex'].includes(engine)) throw new Error('执行引擎无效');
+  const keys = engine === 'claude' ? ENV_KEYS : engine === 'codex' ? CODEX_ENV_KEYS : AGY_ENV_KEYS;
   if (Object.keys(profile.env).some(key => !keys.has(key))) throw new Error('环境变量与执行引擎不匹配');
+  if (engine === 'codex') {
+    if (profile.connection !== undefined) throw new Error('Codex 不支持 Gemini 连接方式');
+    const { OPENAI_BASE_URL: base, OPENAI_API_KEY: key, CODEX_MODEL: model } = profile.env;
+    if (base || key) {
+      if (!base || !key || !model?.trim()) throw new Error('Codex 自定义网关需要同时填写地址、API Key 和模型 ID；全部留空则使用主机已有配置');
+      const url = new URL(base);
+      if (url.protocol !== 'https:' && !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) throw new Error('远端网关必须使用 HTTPS，避免暴露 API Key');
+    }
+    if (model && (model.trim() !== model || /\s/.test(model) || model.length > 200)) throw new Error('Codex 模型 ID 无效');
+    return;
+  }
   if (engine === 'claude') {
     if (profile.connection !== undefined) throw new Error('Claude 配置不支持 Gemini 连接方式');
     if (!profile.env.ANTHROPIC_BASE_URL) throw new Error('请配置 ANTHROPIC_BASE_URL');
     return;
   }
-  if (!['genai', 'openai'].includes(profile.connection ?? 'genai')) throw new Error('网关连接方式无效');
+  if (!['genai', 'openai', 'openai-direct'].includes(profile.connection ?? 'genai')) throw new Error('网关连接方式无效');
   if (!profile.env.AGY_LLM_GATEWAY_URL || !profile.env.AGY_LLM_GATEWAY_API_KEY) throw new Error('请填写 Antigravity 网关地址和 API Key');
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/.test(profile.env.AGY_LLM_GATEWAY_MODELS || '')) throw new Error('请填写一个有效的模型 ID（字母、数字、点、下划线或短横线）');
   const url = new URL(profile.env.AGY_LLM_GATEWAY_URL);
@@ -56,6 +68,8 @@ export type PreparedProfile = { engine: AgentEngine; connection: GatewayConnecti
 function prepareProfile(profile: StoredProfile): PreparedProfile {
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (ALL_ENV_KEYS.has(key) || /^(ANTHROPIC_|CLAUDE_CODE_USE_|ARVINUI_|AGY_|GEMINI_|GOOGLE_|OPENAI_)/.test(key) || ['CLAUDECODE', 'ALL_PROXY', 'all_proxy', 'http_proxy', 'https_proxy', 'no_proxy'].includes(key)) delete env[key];
+  if (profile.engine === 'codex') for (const key of Object.keys(env)) if (key.startsWith('CODEX_') && key !== 'CODEX_HOME') delete env[key];
+  if (profile.engine === 'codex' && !profile.env.OPENAI_BASE_URL && profile.env.OPENAI_API_KEY === undefined && process.env.OPENAI_API_KEY) env.OPENAI_API_KEY = process.env.OPENAI_API_KEY;
   for (const [key, value] of Object.entries(profile.env)) if (value !== null) env[key] = value;
   return { engine: profile.engine ?? 'claude', connection: profile.connection ?? 'genai', env };
 }
@@ -110,10 +124,11 @@ export class ConfigurationStore {
     const env = mergeEnvironment(existing?.env || {}, input.env, input.removeKeys);
     const engine = input.engine ?? existing?.engine ?? 'claude';
     if (existing && engine !== (existing.engine ?? 'claude')) throw new Error('已有模型配置不能更换执行引擎，请新增配置');
-    const connection = input.connection ?? existing?.connection ?? 'genai';
-    if (existing && (env.ANTHROPIC_BASE_URL !== existing.env.ANTHROPIC_BASE_URL || env.AGY_LLM_GATEWAY_URL !== existing.env.AGY_LLM_GATEWAY_URL || connection !== (existing.connection ?? 'genai')) && input.confirmProviderChange !== true) throw new Error('修改服务地址前请确认已有上下文可能发送给新的服务商');
+    const connection = input.connection ?? (existing ? existing.connection ?? 'genai' : engine === 'antigravity' ? 'openai-direct' : 'genai');
+    if (existing && (env.ANTHROPIC_BASE_URL !== existing.env.ANTHROPIC_BASE_URL || env.AGY_LLM_GATEWAY_URL !== existing.env.AGY_LLM_GATEWAY_URL || env.OPENAI_BASE_URL !== existing.env.OPENAI_BASE_URL || connection !== (existing.connection ?? 'genai')) && input.confirmProviderChange !== true) throw new Error('修改服务地址前请确认已有上下文可能发送给新的服务商');
     if (engine === 'claude' && input.connection !== undefined) throw new Error('Claude 配置不支持 Gemini 连接方式');
-    const entry: StoredProfile = { name, env, ...(engine !== 'claude' ? { engine, connection } : {}) };
+    if (engine === 'codex' && input.connection !== undefined) throw new Error('Codex 不支持 Gemini 连接方式');
+    const entry: StoredProfile = { name, env, ...(engine !== 'claude' ? { engine } : {}), ...(engine === 'antigravity' ? { connection } : {}) };
     validateProfile(entry);
     if (existing && existing.name !== name) {
       for (const settings of Object.values(data.defaults)) if (settings.profile === existing.name) settings.profile = name;
@@ -148,6 +163,10 @@ export class ConfigurationStore {
     validateSettings(settings, daily);
     const profile = data.profiles.find(entry => entry.name === settings.profile);
     if (!profile) throw new Error(`模型配置不存在：${settings.profile}。请在左下角设置中选择模型`);
+    if (profile.engine === 'codex') {
+      if (daily) throw new Error('Codex 当前仅支持项目会话；日常问答要求完全禁用工具，请选择其他引擎');
+      if (settings.effort === 'max') throw new Error('Codex 不支持 max，请选择默认或 low / medium / high / xhigh');
+    }
     if (profile.engine === 'antigravity') {
       if (settings.effort !== 'default') throw new Error('Antigravity 当前仅支持默认推理强度');
     }

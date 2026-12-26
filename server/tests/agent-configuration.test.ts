@@ -75,4 +75,51 @@ describe('engine-aware configuration and metadata', () => {
     try { checkAdminGateway(configuration.prepare('Gemini'), [file]); } catch (error) { expect(String(error)).not.toMatch(/secret-admin-key|private-admin/); }
     expect(fs.readFileSync(file)).toEqual(original);
   });
+
+  it('defaults new Antigravity profiles to direct OpenAI without migrating legacy configurations', () => {
+    const directory = fs.mkdtempSync(path.join(tmpdir(), 'arvin-profile-compat-')); directories.push(directory);
+    const file = path.join(directory, 'config.json');
+    const { connection: _connection, ...native } = profile;
+    fs.writeFileSync(file, JSON.stringify({ version: 1, profiles: [profile, { ...native, name: 'Legacy native' }], defaults: {} }));
+    const original = fs.readFileSync(file);
+    const configuration = new ConfigurationStore(file);
+    expect(configuration.prepare('Gemini').connection).toBe('openai');
+    expect(configuration.prepare('Legacy native').connection).toBe('genai');
+    expect(fs.readFileSync(file)).toEqual(original);
+    configuration.saveProfile({ ...native, name: 'New direct' });
+    configuration.saveProfile({ previousName: 'Legacy native', name: 'Legacy native', env: {} });
+    expect(configuration.prepare('New direct').connection).toBe('openai-direct');
+    expect(configuration.prepare('Legacy native').connection).toBe('genai');
+    expect(configuration.prepare('Gemini').connection).toBe('openai');
+    expect(() => configuration.saveProfile({ previousName: 'Gemini', name: 'Gemini', connection: 'openai-direct', env: {} })).toThrow();
+    configuration.saveProfile({ previousName: 'Gemini', name: 'Gemini', connection: 'openai-direct', env: {}, confirmProviderChange: true });
+    expect(configuration.prepare('Gemini').env).toMatchObject(profile.env);
+    expect(new ConfigurationStore(file).prepare('Gemini').connection).toBe('openai-direct');
+  });
+
+  it('allows a matching OpenAI administrator policy only for direct OpenAI and never rewrites it', () => {
+    const directory = fs.mkdtempSync(path.join(tmpdir(), 'arvin-direct-policy-')); directories.push(directory);
+    const file = path.join(directory, 'admin_settings.json');
+    fs.writeFileSync(file, JSON.stringify({ gateway: { enabled: true, wireProtocol: 'openai', url: profile.env.AGY_LLM_GATEWAY_URL + '/', apiKey: profile.env.AGY_LLM_GATEWAY_API_KEY } }));
+    const original = fs.readFileSync(file);
+    const configuration = new ConfigurationStore(':memory:');
+    configuration.saveProfile({ ...profile, connection: 'openai-direct' });
+    const prepared = configuration.prepare('Gemini');
+    expect(() => checkAdminGateway(prepared, [file])).not.toThrow();
+    expect(() => checkAdminGateway({ ...prepared, connection: 'genai' }, [file])).toThrow('管理员');
+    expect(() => checkAdminGateway({ ...prepared, connection: 'openai' }, [file])).toThrow('管理员');
+    expect(() => checkAdminGateway({ ...prepared, env: { ...prepared.env, AGY_LLM_GATEWAY_API_KEY: 'different' } }, [file])).toThrow('密钥');
+    expect(() => checkAdminGateway({ ...prepared, env: { ...prepared.env, AGY_LLM_GATEWAY_URL: 'https://other.example' } }, [file])).toThrow('管理员');
+    expect(fs.readFileSync(file)).toEqual(original);
+    fs.writeFileSync(file, JSON.stringify({ gateway: { enabled: false } }));
+    expect(() => checkAdminGateway(prepared, [file])).toThrow('管理员');
+  });
+
+  it('rejects a globally pinned key for the legacy bridge even if it matches the upstream key', () => {
+    const directory = fs.mkdtempSync(path.join(tmpdir(), 'arvin-bridge-policy-')); directories.push(directory);
+    const file = path.join(directory, 'admin_settings.json');
+    fs.writeFileSync(file, JSON.stringify({ gateway: { enabled: true, wireProtocol: 'genai', apiKey: profile.env.AGY_LLM_GATEWAY_API_KEY } }));
+    const configuration = new ConfigurationStore(':memory:'); configuration.saveProfile(profile);
+    expect(() => checkAdminGateway(configuration.prepare('Gemini'), [file])).toThrow('密钥');
+  });
 });

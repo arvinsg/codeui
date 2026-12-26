@@ -5,12 +5,13 @@ import { createInterface } from 'node:readline';
 
 const directory = process.argv[process.argv.indexOf('--gemini-dir') + 1];
 fs.mkdirSync(directory, { recursive: true });
-fs.writeFileSync(path.join(directory, 'launch.json'), JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }));
+fs.writeFileSync(path.join(directory, 'launch.json'), JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), gateway: { url: process.env.AGY_LLM_GATEWAY_URL, protocol: process.env.AGY_LLM_GATEWAY_WIRE_PROTOCOL } }));
 const log = path.join(directory, 'requests.jsonl');
 const nativeId = 'fake-native-session';
 const model = process.env.AGY_LLM_GATEWAY_MODELS;
+const availableModel = model === 'ep-unlisted' ? 'catalogue-only-name' : model;
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
-const response = { models: { currentModelId: model, availableModels: [{ modelId: model, name: model }] }, modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }] } };
+const response = { models: { currentModelId: availableModel, availableModels: [{ modelId: availableModel, name: availableModel }] }, modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }] } };
 let pendingPrompt;
 createInterface({ input: process.stdin }).on('line', async line => {
   const message = JSON.parse(line);
@@ -33,6 +34,21 @@ createInterface({ input: process.stdin }).on('line', async line => {
       return;
     }
     if (text === 'wait') return;
+    if (text === 'progress-wait') {
+      setInterval(() => send({ method: 'session/update', params: { sessionId: nativeId, update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' } } }), 50);
+      return;
+    }
+    if (text === 'openai-direct') {
+      try {
+        if (process.env.AGY_LLM_GATEWAY_WIRE_PROTOCOL !== 'openai') throw new Error('Expected direct OpenAI protocol');
+        const upstream = await fetch(`${process.env.AGY_LLM_GATEWAY_URL}/v1/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${process.env.AGY_LLM_GATEWAY_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, messages: [{ role: 'user', content: text }] }) });
+        if (!upstream.ok) throw new Error('Upstream rejected direct request');
+        const body = await upstream.json();
+        send({ method: 'session/update', params: { sessionId: nativeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: body.choices[0].message.content } } } });
+        send({ id: message.id, result: { stopReason: 'end_turn' } });
+      } catch { send({ id: message.id, error: { code: -32000, message: 'Direct request failed' } }); }
+      return;
+    }
     if (process.argv.includes('--agent') && text !== 'daily-tool') {
       pendingPrompt = message.id;
       if (text === 'daily-permission') {

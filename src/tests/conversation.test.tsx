@@ -1,18 +1,33 @@
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { DisplayBlock, DisplayMessage, RunEvent } from '../../shared/types';
 import { applyMessageEvent } from '../../shared/message-state';
 import { conversationTurns, runningDescription, turnPresentation } from '../conversation';
 import { ConversationTurn } from '../components/ConversationTurn';
+import { ChatView } from '../components/ChatView';
 import { Markdown } from '../components/Markdown';
 import { highlightCode } from '../codeHighlight';
 import { sessionReducer } from '../sessionReducer';
+
+vi.mock('../components/useChatScroll', () => ({ useChatScroll: () => ({
+  scrollRef: { current: null }, columnRef: { current: null }, onScroll: vi.fn(), pauseFollowing: vi.fn(), navigateTo: vi.fn(), followLatest: vi.fn(), showBack: false, hasNewContent: false,
+}) }));
 
 const message = (id: string, blocks: DisplayBlock[], role: DisplayMessage['role'] = 'assistant'): DisplayMessage => ({ id, sessionId: 'session', role, createdAt: '', blocks });
 const text = (id: string, content = id): DisplayBlock => ({ id, kind: 'text', text: content });
 const tool: DisplayBlock = { id: 'tool', kind: 'tool', toolUseId: 'tool', name: 'Bash', input: { command: 'pwd' }, status: 'running' };
 
 describe('conversation presentation', () => {
+  it('shows quiet-task guidance outside the conversation and explains a service shutdown separately', () => {
+    const view = sessionReducer({}, { type: 'history', sessionId: 'session', messages: [], run: { runId: 'run', isRunning: true, idleWarning: true, lastSeq: 1 } }).session;
+    const render = (value: typeof view) => renderToStaticMarkup(<ChatView sessionId="session" view={value} positions={new Map()} onLoadOlder={() => {}} />);
+    expect(render(view)).toContain('平台未自动停止');
+    expect(render(view)).not.toContain('class="user-bubble"');
+    expect(render({ ...view, idleWarning: false })).not.toContain('平台未自动停止');
+    expect(render({ ...view, permissions: [{ requestId: 'request', sessionId: 'session', toolUseId: 'tool', toolName: 'Bash', input: {} }] })).not.toContain('平台未自动停止');
+    expect(render({ ...view, running: false, runOutcome: 'stopped', runEndReason: 'server_shutdown' })).toContain('服务关闭，本轮已停止');
+  });
+
   it('groups multi-message tool runs by user turn, including a partial history window', () => {
     const messages = [message('partial', [text('old')]), message('user', [text('prompt')], 'user'), message('first', [tool]), message('last', [text('answer')])];
     expect(conversationTurns(messages).map(turn => [turn.id, turn.messages.length])).toEqual([['partial', 1], ['user', 3]]);

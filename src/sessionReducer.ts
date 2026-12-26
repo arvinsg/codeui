@@ -1,4 +1,4 @@
-import type { DisplayMessage, PermissionRequest, RunEvent, RunSnapshot } from '../shared/types';
+import type { DisplayMessage, PermissionRequest, RunEndReason, RunEvent, RunSnapshot } from '../shared/types';
 import { applyMessageEvent } from '../shared/message-state';
 import { boundPendingEvents, boundSessionMessages } from './sessionCache';
 
@@ -12,6 +12,8 @@ export type SessionViewState = {
   running: boolean;
   runError: string | null;
   runOutcome?: 'complete' | 'stopped' | 'failed';
+  idleWarning?: boolean;
+  runEndReason?: RunEndReason;
   runId: string | null;
   lastSeqByRun: Record<string, number>;
   pendingEvents: RunEvent[];
@@ -34,14 +36,16 @@ export type SessionAction =
 const emptySession = (): SessionViewState => ({ loaded: false, hasMore: false, offset: 0, loadingOlder: false, messages: [], running: false, runError: null, runId: null, lastSeqByRun: {}, pendingEvents: [], settledMessageIds: [], permissions: [] });
 
 function withSnapshot(session: SessionViewState, run: RunSnapshot | null): SessionViewState {
-  if (!run) return { ...session, running: false, runId: null, runOutcome: undefined, permissions: [] };
+  if (!run) return { ...session, running: false, runId: null, runOutcome: undefined, runEndReason: undefined, idleWarning: false, permissions: [] };
   const runMessageIds = new Set(run.messages?.map(message => message.id));
   return {
     ...session,
     running: run.isRunning,
     runId: run.runId,
     runError: run.error || null,
-    runOutcome: run.isRunning ? undefined : run.error || run.success === false ? 'failed' : run.stopped ? 'stopped' : run.success ? 'complete' : undefined,
+    runOutcome: run.isRunning ? undefined : run.error ? 'failed' : run.stopped ? 'stopped' : run.success === false ? 'failed' : run.success ? 'complete' : undefined,
+    idleWarning: run.isRunning && Boolean(run.idleWarning),
+    runEndReason: run.isRunning ? undefined : run.endReason,
     messages: run.messages && !session.hasNewer ? [...session.messages.filter(message => !runMessageIds.has(message.id)), ...run.messages] : session.messages,
     lastSeqByRun: run.messages ? { [run.runId]: run.lastSeq } : session.lastSeqByRun,
     permissions: run.permissions ?? (run.isRunning ? session.permissions : []),
@@ -56,6 +60,8 @@ function applyEvent(session: SessionViewState, event: RunEvent, replay = false):
     next.running = true;
     next.runError = null;
     next.runOutcome = undefined;
+    next.idleWarning = false;
+    next.runEndReason = undefined;
     next.permissions = [];
     next.lastSeqByRun = { [event.runId]: event.seq };
   }
@@ -63,8 +69,11 @@ function applyEvent(session: SessionViewState, event: RunEvent, replay = false):
     next.running = false;
     next.runError = event.payload.error || null;
     next.runOutcome = event.payload.error ? 'failed' : event.payload.stopped ? 'stopped' : event.payload.success ? 'complete' : 'failed';
+    next.idleWarning = false;
+    next.runEndReason = event.payload.endReason;
     next.permissions = [];
   }
+  if (event.type === 'run.idle' && next.running) next.idleWarning = event.payload.idle;
   if (event.type === 'permission.request') next.permissions = [...next.permissions.filter(item => item.requestId !== event.payload.request.requestId), event.payload.request];
   if (event.type === 'permission.resolved') next.permissions = next.permissions.filter(item => item.requestId !== event.payload.requestId);
   return next;

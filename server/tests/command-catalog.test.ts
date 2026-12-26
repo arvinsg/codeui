@@ -2,6 +2,15 @@ import { describe, expect, it, vi } from 'vitest';
 import { AgentCommands, assertCommandAvailable, commandCatalogKey, normalizeCommands } from '../command-catalog.js';
 
 describe('engine command discovery', () => {
+  it('isolates the command cache by Antigravity connection mode without changing Claude keys', () => {
+    const environment = { AGY_LLM_GATEWAY_API_KEY: 'private-key' };
+    const connections = ['genai', 'openai', 'openai-direct'] as const;
+    const keys = connections.map(connection => commandCatalogKey('project', 'model', 'antigravity', environment, connection));
+    expect(new Set(keys).size).toBe(3);
+    expect(keys.join('')).not.toContain('private-key');
+    expect(commandCatalogKey('project', 'model', 'antigravity', environment)).toBe(keys[0]);
+    expect(commandCatalogKey('project', 'model', 'claude', {}, 'genai')).toBe(commandCatalogKey('project', 'model', 'claude', {}, 'openai-direct'));
+  });
   it('accepts SDK and ACP descriptions but filters workspace and CLI configuration operations', () => {
     const commands = normalizeCommands([{ name: 'review', description: '检查代码', input: { hint: '<path>' } }, { name: 'review', description: '新说明', argumentHint: '<file>' }, { name: 'login' }, { name: 'config' }, { name: 'model' }, { name: '../secret' }, { name: 'plugin:review' }]);
     expect(commands).toEqual([{ name: 'review', description: '新说明', argumentHint: '<file>' }, { name: 'plugin:review', description: '', argumentHint: '' }]);

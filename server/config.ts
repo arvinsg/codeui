@@ -1,6 +1,7 @@
 import { homedir, hostname } from 'node:os';
 import { isIP } from 'node:net';
 import path from 'node:path';
+import { existsSync } from 'node:fs';
 import type { InstanceIdentity } from '../shared/types.js';
 
 const readPort = (name: string, fallback: number): number => {
@@ -11,6 +12,7 @@ const readPort = (name: string, fallback: number): number => {
 };
 
 const dataDirectory = path.resolve(process.env.ARVINUI_HOME || path.join(homedir(), '.arvinui'));
+const bundledCodex = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 const rawHost = (process.env.ARVINUI_HOST ?? '127.0.0.1').trim();
 if (!isIP(rawHost) || rawHost.includes('%')) throw new Error('ARVINUI_HOST 必须为具体 IPv4 或 IPv6 地址，不含端口、方括号或区域 ID');
 const host = isIP(rawHost) === 6 ? new URL(`http://[${rawHost}]`).hostname.slice(1, -1) : rawHost;
@@ -39,6 +41,7 @@ export const config = {
   webPort: readPort('ARVINUI_WEB_PORT', 5173),
   cliPath: process.env.CLAUDE_CLI_PATH || 'claude',
   agyPath: process.env.AGY_CLI_PATH || 'agy',
+  codexPath: process.env.CODEX_CLI_PATH || (process.platform === 'darwin' && existsSync(bundledCodex) ? bundledCodex : 'codex'),
   agentDirectory: path.join(dataDirectory, 'agents'),
   claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude'),
   dataDirectory,

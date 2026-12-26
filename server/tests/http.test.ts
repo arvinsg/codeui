@@ -25,7 +25,7 @@ beforeAll(async () => {
   origin = `http://127.0.0.1:${port}`;
   child = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
     cwd: process.cwd(),
-    env: { ...process.env, HOME: directory, ARVINUI_HOST: '127.0.0.1', ARVINUI_PORT: String(port), ARVINUI_WEB_PORT: String(port), ARVINUI_HOME: directory, CLAUDE_CONFIG_DIR: path.join(directory, 'claude'), CLAUDE_CLI_PATH: path.join(directory, 'nonexistent-claude') },
+    env: { ...process.env, HOME: directory, ARVINUI_HOST: '127.0.0.1', ARVINUI_PORT: String(port), ARVINUI_WEB_PORT: String(port), ARVINUI_HOME: directory, CLAUDE_CONFIG_DIR: path.join(directory, 'claude'), CLAUDE_CLI_PATH: path.join(directory, 'nonexistent-claude'), CODEX_CLI_PATH: path.resolve('server/tests/fixtures/fake-codex.mjs'), CODEX_HOME: path.join(directory, 'codex') },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   await new Promise<void>((resolve, reject) => {
@@ -42,6 +42,75 @@ afterAll(async () => {
 });
 
 describe('HTTP and WebSocket boundaries', () => {
+  it('serves Codex history and export, preserves disconnected runs, and releases deleted sessions', async () => {
+    const headers = { 'Content-Type': 'application/json' };
+    const projectDirectory = path.join(directory, 'codex-http-project');
+    await mkdir(projectDirectory);
+    const saved = await fetch(`${origin}/api/profiles`, { method: 'POST', headers, body: JSON.stringify({ name: 'HTTP Codex', engine: 'codex', env: {} }) });
+    expect(saved.status).toBe(200);
+    const checked = await fetch(`${origin}/api/profiles/HTTP%20Codex/check`, { method: 'POST', headers, body: '{}' });
+    expect(await checked.json()).toMatchObject({ loadSession: true, message: expect.stringContaining('未发送模型请求') });
+    const imported = await fetch(`${origin}/api/projects`, { method: 'POST', headers, body: JSON.stringify({ path: projectDirectory }) }).then(response => response.json()) as { project: Project };
+    const created = await fetch(`${origin}/api/projects/${imported.project.id}/sessions`, { method: 'POST', headers, body: '{}' }).then(response => response.json()) as { session: SessionSummary };
+    let socket = new WebSocket(origin.replace('http:', 'ws:') + '/ws', { origin });
+    const frames: ServerFrame[] = [];
+    socket.on('message', data => frames.push(JSON.parse(String(data)) as ServerFrame));
+    await once(socket, 'open');
+    try {
+      socket.send(JSON.stringify({ type: 'chat.send', requestId: 'codex-http-wait', sessionId: created.session.id, text: 'wait', profile: 'HTTP Codex' }));
+      await expect.poll(() => frames.some(frame => frame.type === 'event' && frame.event.type === 'message.start')).toBe(true);
+      const closed = once(socket, 'close'); socket.close(); await closed;
+      const status = await fetch(`${origin}/api/sessions/${created.session.id}/run`).then(response => response.json()) as { run: { isRunning: boolean } };
+      expect(status.run.isRunning).toBe(true);
+      socket = new WebSocket(origin.replace('http:', 'ws:') + '/ws', { origin });
+      socket.on('message', data => frames.push(JSON.parse(String(data)) as ServerFrame));
+      await once(socket, 'open');
+      socket.send(JSON.stringify({ type: 'chat.subscribe', sessionId: created.session.id, lastSeq: 0 }));
+      await expect.poll(() => frames.some(frame => frame.type === 'subscription.current' && frame.run?.isRunning)).toBe(true);
+      socket.send(JSON.stringify({ type: 'chat.abort', sessionId: created.session.id }));
+      await expect.poll(() => frames.some(frame => frame.type === 'event' && frame.event.type === 'run.finished' && frame.event.payload.stopped)).toBe(true);
+      socket.send(JSON.stringify({ type: 'chat.send', requestId: 'codex-http-follow-up', sessionId: created.session.id, text: 'tools', profile: 'HTTP Codex' }));
+      await expect.poll(() => frames.some(frame => frame.type === 'event' && frame.event.type === 'run.finished' && frame.event.payload.success)).toBe(true);
+      const history = await fetch(`${origin}/api/sessions/${created.session.id}/messages`).then(response => response.json()) as { messages: Array<{ role: string }> };
+      expect(history.messages.filter((message: { role: string }) => message.role === 'user')).toHaveLength(2);
+      expect(JSON.stringify(history)).toContain('Codex: tools');
+      const exported = await fetch(`${origin}/api/sessions/${created.session.id}/export`);
+      expect(exported.status).toBe(200);
+      expect(await exported.text()).toContain('Codex: tools');
+      expect((await fetch(`${origin}/api/sessions/${created.session.id}/fork`, { method: 'POST', headers, body: '{}' })).status).toBe(409);
+      expect((await fetch(`${origin}/api/sessions/${created.session.id}`, { method: 'DELETE', headers })).status).toBe(200);
+      await expect(readFile(path.join(directory, 'agents', created.session.id, 'messages.jsonl'))).rejects.toThrow();
+    } finally {
+      socket.close();
+      await fetch(`${origin}/api/profiles/HTTP%20Codex`, { method: 'DELETE', headers, body: '{}' });
+      await fetch(`${origin}/api/projects/${imported.project.id}`, { method: 'DELETE', headers });
+    }
+  });
+
+  it('omits CLI task notices from served history and discovered titles without modifying the transcript', async () => {
+    const id = randomUUID();
+    const projectPath = path.join(directory, 'notification-project');
+    const transcripts = path.join(directory, 'claude', 'projects', 'notification-project');
+    const file = path.join(transcripts, `${id}.jsonl`);
+    await mkdir(projectPath);
+    await mkdir(transcripts, { recursive: true });
+    const original = [
+      { type: 'user', uuid: 'notice', sessionId: id, cwd: projectPath, message: { role: 'user', content: '<task-notification><task-id>__orphan_summary__:shell</task-id><status>stopped</status><summary>Background tasks stopped</summary></task-notification>' } },
+      { type: 'user', uuid: 'human', sessionId: id, message: { role: 'user', content: '检查当前实现' } },
+      { type: 'user', uuid: 'sourced-notice', sessionId: id, origin: { kind: 'task-notification' }, message: { role: 'user', content: 'Background tasks stopped' } },
+      { type: 'assistant', uuid: 'answer', sessionId: id, message: { id: 'answer', role: 'assistant', content: [{ type: 'text', text: '已完成检查' }] } },
+    ].map(record => JSON.stringify(record)).join('\n') + '\n';
+    await writeFile(file, original);
+    const refreshed = await fetch(origin + '/api/projects/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    expect(refreshed.status).toBe(200);
+    const listed = await fetch(origin + '/api/sessions').then(response => response.json()) as { sessions: SessionSummary[] };
+    expect(listed.sessions.find(session => session.id === id)?.title).toBe('检查当前实现');
+    const response = await fetch(origin + `/api/sessions/${id}/messages`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ total: 2, hasMore: false, offset: 2, messages: [{ id: 'human', role: 'user' }, { id: 'answer', role: 'assistant' }] });
+    expect(await readFile(file, 'utf8')).toBe(original);
+  });
+
   it.each(['GET', 'POST'])('unknown %s API routes return JSON rather than the SPA fallback', async method => {
     const response = await fetch(`${origin}/api/missing-route`, { method, headers: { 'Content-Type': 'application/json' }, ...(method === 'POST' ? { body: '{}' } : {}) });
     expect(response.status).toBe(404);

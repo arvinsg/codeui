@@ -81,7 +81,7 @@ describe('HTTP and WebSocket token authentication', () => {
     const status = await fetch(fixture.origin + '/api/auth/status');
     expect(status.headers.get('cache-control')).toBe('no-store');
     expect(await status.json()).toEqual({ enabled: true, authenticated: false, expiresAt: null, instance: { name: 'test-instance', kind: 'local' } });
-    for (const endpoint of ['/api/profiles', '/api/projects', '/api/sessions', '/api/runs', '/api/storage', '/api/health', '/api/missing']) {
+    for (const endpoint of ['/api/profiles', '/api/projects', '/api/sessions', '/api/sessions/private/export', '/api/runs', '/api/storage', '/api/health', '/api/missing']) {
       const response = await fetch(fixture.origin + endpoint);
       expect(response.status).toBe(401);
       expect(await response.text()).not.toContain(token);

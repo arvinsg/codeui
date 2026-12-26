@@ -82,6 +82,7 @@ async function antigravityCommands(directory: string, profile: PreparedProfile, 
 }
 
 export async function discoverCommands(directory: string, profile: PreparedProfile, parentSignal: AbortSignal): Promise<unknown> {
+  if (profile.engine === 'codex') return [];
   const controller = new AbortController();
   const abort = () => controller.abort();
   parentSignal.addEventListener('abort', abort, { once: true });

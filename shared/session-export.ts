@@ -1,0 +1,2 @@
+export const MAX_EXPORT_BYTES = 32 * 1024 * 1024;
+export const MAX_EXPORT_SOURCE_BYTES = 128 * 1024 * 1024;

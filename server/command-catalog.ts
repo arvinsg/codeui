@@ -1,4 +1,4 @@
-import type { AgentCommand, CommandCatalog } from '../shared/types.js';
+import type { AgentCommand, CommandCatalog, GatewayConnection } from '../shared/types.js';
 import { createHash } from 'node:crypto';
 import { AGY_ENV_KEYS, ENV_KEYS } from './configuration.js';
 
@@ -64,4 +64,4 @@ export class AgentCommands {
 }
 
 export const commandCatalog = new AgentCommands();
-export const commandCatalogKey = (projectId: string, profile: string, engine: string, environment: NodeJS.ProcessEnv): string => JSON.stringify([projectId, profile, engine, createHash('sha256').update(JSON.stringify([...ENV_KEYS, ...AGY_ENV_KEYS, 'HOME', 'PATH', 'CLAUDE_CONFIG_DIR', 'XDG_CONFIG_HOME'].map(key => [key, environment[key] || '']))).digest('hex')]);
+export const commandCatalogKey = (projectId: string, profile: string, engine: string, environment: NodeJS.ProcessEnv, connection: GatewayConnection = 'genai'): string => JSON.stringify([projectId, profile, engine, engine === 'antigravity' ? connection : null, createHash('sha256').update(JSON.stringify([...ENV_KEYS, ...AGY_ENV_KEYS, 'HOME', 'PATH', 'CLAUDE_CONFIG_DIR', 'XDG_CONFIG_HOME'].map(key => [key, environment[key] || '']))).digest('hex')]);

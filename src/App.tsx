@@ -17,6 +17,7 @@ import { DeleteSessionDialog, RenameSessionDialog } from './components/SessionDi
 import { Sidebar } from './components/Sidebar';
 import { useChatController } from './useChatController';
 import { useTheme } from './useTheme';
+import { useSessionExport } from './useSessionExport';
 import { ThemeMenu } from './components/ThemeMenu';
 import { ConfigurationDialog } from './components/ConfigurationDialog';
 import { EngineSwitchDialog } from './components/EngineSwitchDialog';
@@ -44,6 +45,7 @@ const stored = <Value,>(key: string, fallback: Value): Value => {
 };
 
 export default function App() {
+  const sessionExport = useSessionExport();
   const [projects, setProjects] = useState<Project[]>([]);
   const [allSessions, setAllSessions] = useState<SessionSummary[]>([]);
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
@@ -185,7 +187,7 @@ export default function App() {
     const profile = profiles.find(entry => entry.name === name);
     const bound = selectedSession?.engine ?? (selectedSession?.hasTranscript ? 'claude' : undefined);
     if (bound && bound !== (profile?.engine || 'claude')) { setEngineSwitch(name); return; }
-    chooseForRun({ profile: name, ...(profile?.engine === 'antigravity' ? { effort: 'default' } : {}) });
+    chooseForRun({ profile: name, ...(profile?.engine === 'antigravity' || profile?.engine === 'codex' ? { effort: 'default' } : {}) });
     if (selectedSession && !newConversation) {
       const id = selectedSession.id;
       void updateSession(id, { lastProfile: name }).then(() => {
@@ -298,6 +300,7 @@ export default function App() {
   };
 
   const handleSessionAction = (action: SessionAction, session: SessionSummary) => {
+    if (action === 'export') { void sessionExport.exportSession(session); return; }
     if (action === 'pin') {
       void updateSession(session.id, { pinned: !session.pinned }).then(() => setAppError('')).catch(cause => setAppError(cause instanceof Error ? cause.message : String(cause)));
       return;
@@ -417,11 +420,14 @@ export default function App() {
   ) : null;
   const blankSession = selectedSession && (newConversation || (chat.view.loaded && chat.view.messages.length === 0 && !chat.view.running && !chat.view.runError));
 
+  const exportNotice = sessionExport.notice && <div className="export-notice" role={sessionExport.notice.error ? 'alert' : 'status'}><span>{sessionExport.notice.message}</span><button type="button" className="button secondary" onClick={sessionExport.exportingId ? sessionExport.cancel : sessionExport.dismiss}>{sessionExport.exportingId ? '取消导出' : '关闭提示'}</button></div>;
+
   return (
     <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
       {sidebarOpen && <button className="sidebar-scrim" aria-label="关闭侧栏" onClick={() => setSidebarOpen(false)} />}
       <div className={`sidebar-seat ${sidebarOpen ? 'open' : ''}`}>
         <Sidebar
+          exportingId={sessionExport.exportingId}
           scope={scope} onScopeChange={switchScope} onSettings={() => setConfigurationTarget('global')}
           projects={projects} sessions={visibleSessions} selectedProjectId={selectedProject?.id || null} selectedSessionId={sessionId}
           runningSessionIds={runningSessionIds} forkingId={forkingId}
@@ -435,7 +441,7 @@ export default function App() {
         <header className="topbar">
           <button type="button" className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="打开侧栏"><Menu size={19} /></button>
           <button type="button" className="icon-button desktop-sidebar-toggle" onClick={() => setSidebarCollapsed(value => !value)} aria-label={sidebarCollapsed ? '展开侧栏' : '收起侧栏'}>{sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button>
-          <div className="topbar-title"><strong>{selectedSession?.title || selectedProject?.name || (scope === 'daily' ? '日常会话' : 'Arvin UI')}</strong><span title={selectedProject?.path}>{scope === 'daily' ? <MessageSquare size={12} /> : <Folder size={12} />}{scope === 'daily' ? '日常 · 无工具' : selectedProject?.name || '工作空间'}<span className="breadcrumb-divider">/</span>{displayedEngine === 'antigravity' ? 'Antigravity' : 'Claude Code'}</span></div>
+          <div className="topbar-title"><strong>{selectedSession?.title || selectedProject?.name || (scope === 'daily' ? '日常会话' : 'Arvin UI')}</strong><span title={selectedProject?.path}>{scope === 'daily' ? <MessageSquare size={12} /> : <Folder size={12} />}{scope === 'daily' ? '日常 · 无工具' : selectedProject?.name || '工作空间'}<span className="breadcrumb-divider">/</span>{displayedEngine === 'codex' ? 'Codex' : displayedEngine === 'antigravity' ? 'Antigravity' : 'Claude Code'}</span></div>
           <div className="topbar-actions"><InstanceBadge className="instance-topbar" />{chat.view.running && <span className="running-badge"><span />运行中</span>}<ThemeMenu preference={theme.preference} onChange={theme.setPreference} /></div>
         </header>
         {!chat.connected && <div className="connection-banner" role="status"><WifiOff size={14} />正在连接工作台服务 · 草稿会保留，任务不会自动重发</div>}
@@ -453,7 +459,8 @@ export default function App() {
       </main>
       {projectDialog && <ProjectDialog onClose={() => setProjectDialog(false)} onImport={importProject} />}
       {engineSwitch && <EngineSwitchDialog profile={engineSwitch} onClose={() => setEngineSwitch(null)} onConfirm={switchEngine} />}
-      {historyOpen && <HistoryDialog sessions={visibleSessions} actionError={appError} onClose={() => setHistoryOpen(false)} onOpen={openHistorySession} onAction={handleSessionAction} runningSessionIds={runningSessionIds} forkingId={forkingId} />}
+      {historyOpen && <HistoryDialog exportNotice={exportNotice} exportingId={sessionExport.exportingId} sessions={visibleSessions} actionError={appError} onClose={() => setHistoryOpen(false)} onOpen={openHistorySession} onAction={handleSessionAction} runningSessionIds={runningSessionIds} forkingId={forkingId} />}
+      {!historyOpen && exportNotice}
       {removeTarget && <RemoveProjectDialog project={removeTarget} sessionCount={allSessions.filter(session => session.projectId === removeTarget.id).length} onClose={() => setRemoveTarget(null)} onConfirm={removeProject} />}
       {renameTarget && <RenameSessionDialog session={renameTarget} onClose={() => setRenameTarget(null)} onSave={renameSession} />}
       {renameProjectTarget && <RenameProjectDialog project={renameProjectTarget} onClose={() => setRenameProjectTarget(null)} onSave={renameProject} />}

@@ -1,8 +1,8 @@
 export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions';
 export type WorkspaceScope = 'project' | 'daily';
 export type InstanceIdentity = { name: string; kind: 'local' | 'server' };
-export type AgentEngine = 'claude' | 'antigravity';
-export type GatewayConnection = 'genai' | 'openai';
+export type AgentEngine = 'claude' | 'antigravity' | 'codex';
+export type GatewayConnection = 'genai' | 'openai' | 'openai-direct';
 export type AgentSettings = { profile: string; effort: string; permissionMode: PermissionMode };
 export type EnvironmentField = { key: string; value?: string; secret: boolean; unset: boolean };
 export type ModelProfile = { name: string; engine?: AgentEngine; connection?: GatewayConnection; environment: EnvironmentField[] };
@@ -98,11 +98,16 @@ export type RunSnapshot = {
   error?: string;
   stopped?: boolean;
   success?: boolean;
+  idleWarning?: boolean;
+  endReason?: RunEndReason;
 };
+
+export type RunEndReason = 'completed' | 'user_stopped' | 'server_shutdown' | 'agent_exited' | 'failed';
 
 export type RunEventPayload = {
   'run.started': { profile: string; effort: string; requestId?: string };
-  'run.finished': { success: boolean; error?: string; stopped?: boolean };
+  'run.idle': { idle: boolean };
+  'run.finished': { success: boolean; error?: string; stopped?: boolean; endReason?: RunEndReason };
   'session.bound': { cliSessionId: string; model?: string };
   'message.user': { message: DisplayMessage };
   'message.start': { message: DisplayMessage };

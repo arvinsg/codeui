@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { ArrowUpRight, Clock3, Folder, MessageSquareText, Pin, Search, X } from 'lucide-react';
 import { api } from '../api';
 import { SessionActionButtons, type SessionAction } from './SessionActionButtons';
@@ -15,7 +15,9 @@ const formatTime = (value: string): string => {
     : { year: 'numeric', month: 'short', day: 'numeric' }).format(date);
 };
 
-export function HistoryDialog({ sessions, actionError, onClose, onOpen, onAction, runningSessionIds, forkingId }: {
+export function HistoryDialog({ exportingId = null, exportNotice, sessions, actionError, onClose, onOpen, onAction, runningSessionIds, forkingId }: {
+  exportNotice?: ReactNode;
+  exportingId?: string | null;
   sessions: SessionSummary[];
   actionError?: string;
   onClose: () => void;
@@ -68,6 +70,7 @@ export function HistoryDialog({ sessions, actionError, onClose, onOpen, onAction
 
   return (
     <div ref={dialogRef} className="modal-backdrop" role="dialog" aria-modal="true" aria-label="历史会话" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
+      {exportNotice}
       <section className="history-dialog" aria-label="历史会话">
         <header className="history-header"><div><h2>历史会话</h2><p>按项目恢复对话，或查找早期提示记录。</p></div><button type="button" className="icon-button" onClick={onClose} aria-label="关闭历史会话"><X size={19} /></button></header>
         <div className="history-search"><Search size={16} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索会话标题、项目或路径…" /></div>
@@ -82,7 +85,7 @@ export function HistoryDialog({ sessions, actionError, onClose, onOpen, onAction
                   <div className="history-project" key={projectId}>
                     <div className="history-project-title" title={group.path}><Folder size={13} /><strong>{group.name}</strong><span>{group.sessions.length}</span></div>
                     {group.sessions.map(session => (
-                      <SessionActionButtons className="history-row" key={session.id} session={session} running={runningSessionIds.has(session.id)} forking={forkingId === session.id} onAction={onAction}>
+                      <SessionActionButtons exportingId={exportingId} className="history-row" key={session.id} session={session} running={runningSessionIds.has(session.id)} forking={forkingId === session.id} onAction={onAction}>
                         <button type="button" className="history-open" onClick={() => { onOpen(session); onClose(); }}>
                           <span className="history-row-main"><strong>{session.title}</strong><span>{session.pinned && <Pin size={11} aria-label="已置顶会话" />}{formatTime(session.updatedAt)}</span></span><ArrowUpRight size={14} />
                         </button>

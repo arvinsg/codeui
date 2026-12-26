@@ -80,6 +80,7 @@
 .chat-loading, .running-note { display: flex; align-items: center; justify-content: center; gap: 7px; color: var(--muted); font-size: 12px; }
 .chat-loading { padding-top: 15vh; }
 .run-error { margin-top: 16px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--danger) 20%, transparent); border-radius: 9px; background: color-mix(in srgb, var(--danger) 7%, transparent); color: var(--danger); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.run-warning { margin-top: 16px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent); border-radius: 9px; background: color-mix(in srgb, var(--warning) 7%, transparent); color: var(--warning); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
 .running-note { justify-content: flex-start; margin-top: 20px; }
 .run-outcome { display: flex; align-items: center; gap: 6px; margin-top: 16px; color: var(--muted); font-size: 11px; }
 .process-toggle { display: flex; align-items: center; gap: 7px; max-width: 100%; margin: 0 0 12px; padding: 6px 3px; border: 0; background: transparent; color: var(--muted); font-size: 12px; text-align: left; }

@@ -6,6 +6,16 @@ import { StreamProjector } from '../stream-projector.js';
 const sdk = (value: unknown): SDKMessage => value as SDKMessage;
 
 describe('StreamProjector', () => {
+  it('does not render task notification echoes as user prompts or command replies', () => {
+    const registry = new RunRegistry();
+    const run = registry.start('session-1');
+    const projector = new StreamProjector(registry, run);
+    projector.project(sdk({ type: 'system', subtype: 'task_notification', task_id: 'background', status: 'stopped', summary: 'Background task stopped' }));
+    projector.project(sdk({ type: 'user', origin: { kind: 'task-notification' }, message: { role: 'user', content: '<task-notification><summary><local-command-stdout>background output</local-command-stdout></summary></task-notification>' } }));
+    expect(run.messages).toEqual([]);
+    expect(run.events).toEqual([]);
+  });
+
   it('does not append final text again after streaming it', () => {
     const registry = new RunRegistry();
     const run = registry.start('session-1');

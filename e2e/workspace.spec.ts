@@ -1,6 +1,7 @@
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import type { ClientCommand, ModelProfile, DisplayMessage, RunEvent, RunSnapshot, ServerFrame, SessionSummary, SettingsView } from '../shared/types';
 import { applyMessageEvent } from '../shared/message-state';
+import { readFile } from 'node:fs/promises';
 
 async function workspace(page: Page, options: { url?: string; rejectSend?: boolean; activeRun?: boolean; disconnectOnSend?: boolean; rejectPreferences?: boolean; manySessions?: boolean; manyTurns?: boolean; turnCount?: number; paged?: boolean; omitAck?: boolean; omitEvents?: boolean; unknownSend?: boolean } = {}) {
   const projects = [{ id: 'alpha', name: 'arvinui', path: '/workspace/arvinui', pinned: false }, { id: 'beta', name: 'design-system', path: '/workspace/design-system', pinned: false }];
@@ -54,7 +55,7 @@ async function workspace(page: Page, options: { url?: string; rejectSend?: boole
         const index = profiles.findIndex(item => item.name === input.previousName);
         const old = profiles[index];
         const environment = (old?.environment || []).filter(field => !input.removeKeys?.includes(field.key) && !(field.key in input.env));
-        const profile: ModelProfile = { name: input.name, ...(input.engine ? { engine: input.engine, connection: input.connection } : {}), environment: [...environment, ...Object.entries(input.env).map(([key, value]) => ({ key, ...(key === 'AGY_LLM_GATEWAY_MODELS' ? { value: String(value) } : {}), secret: key !== 'AGY_LLM_GATEWAY_MODELS', unset: value === null }))] };
+        const profile: ModelProfile = { name: input.name, ...(input.engine ? { engine: input.engine, ...(input.connection ? { connection: input.connection } : {}) } : {}), environment: [...environment, ...Object.entries(input.env).map(([key, value]) => ({ key, ...(['AGY_LLM_GATEWAY_MODELS', 'CODEX_MODEL'].includes(key) ? { value: String(value) } : {}), secret: !['AGY_LLM_GATEWAY_MODELS', 'CODEX_MODEL'].includes(key), unset: value === null }))] };
         if (index >= 0) profiles.splice(index, 1, profile); else profiles.push(profile);
         for (const item of Object.values(defaults)) if (item.profile === input.previousName) item.profile = input.name;
         body = { profile };
@@ -162,8 +163,11 @@ async function workspace(page: Page, options: { url?: string; rejectSend?: boole
         const run = runs.get(command.sessionId)!;
         run.isRunning = false;
         run.stopped = true;
+        run.success = false;
+        run.idleWarning = false;
+        run.endReason = 'user_stopped';
         run.lastSeq += 1;
-        send({ type: 'event', event: { sessionId: command.sessionId, runId: run.runId, seq: run.lastSeq, type: 'run.finished', payload: { success: true, stopped: true } } });
+        send({ type: 'event', event: { sessionId: command.sessionId, runId: run.runId, seq: run.lastSeq, type: 'run.finished', payload: { success: false, stopped: true, endReason: 'user_stopped' } } });
       }
     });
   });
@@ -190,10 +194,57 @@ async function startReviewTurn(page: Page, fixture: Awaited<ReturnType<typeof wo
   return (type: RunEvent['type'], payload: RunEvent['payload']) => {
     const event = { type, payload, sessionId: 'review', runId: run.runId, seq: ++run.lastSeq } as RunEvent;
     run.messages = applyMessageEvent(run.messages || [], event);
-    if (event.type === 'run.finished') { run.isRunning = false; run.stopped = event.payload.stopped; run.error = event.payload.error; }
+    if (event.type === 'run.idle') run.idleWarning = event.payload.idle;
+    if (event.type === 'run.finished') { run.isRunning = false; run.stopped = event.payload.stopped; run.error = event.payload.error; run.success = event.payload.success; run.endReason = event.payload.endReason; run.idleWarning = false; }
     fixture.emit(event);
   };
 }
+
+test('quiet-task warnings preserve running work, survive reload and allow manual stopping', async ({ page }, testInfo) => {
+  const fixture = await workspace(page);
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  const emit = await startReviewTurn(page, fixture);
+  emit('run.idle', { idle: true });
+  await expect(page.locator('.run-warning')).toContainText('平台未自动停止');
+  await expect(page.getByRole('button', { name: '停止任务' })).toBeEnabled();
+  await expect(page.locator('.run-error')).toHaveCount(0);
+  await expect(page.locator('.user-bubble').filter({ hasText: '较长时间未收到' })).toHaveCount(0);
+  expect(fixture.commands.filter(command => command.type === 'chat.abort')).toHaveLength(0);
+  const sends = fixture.commands.filter(command => command.type === 'chat.send').length;
+  await page.screenshot({ path: testInfo.outputPath('quiet-task-desktop.png'), fullPage: true });
+  await page.reload();
+  await expect(page.locator('.run-warning')).toContainText('任务可能仍在运行');
+  await expect(page.getByRole('button', { name: '停止任务' })).toBeEnabled();
+  expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(sends);
+  emit('run.idle', { idle: false });
+  await expect(page.locator('.run-warning')).toHaveCount(0);
+  emit('run.idle', { idle: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(page.locator('.run-warning')).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath('quiet-task-mobile.png'), fullPage: true });
+  await page.getByRole('button', { name: '停止任务' }).click();
+  await expect(page.locator('.run-warning')).toHaveCount(0);
+  await expect(page.locator('.run-outcome')).toContainText('已停止');
+  expect(fixture.commands.filter(command => command.type === 'chat.abort')).toHaveLength(1);
+  await page.reload();
+  await expect(page.locator('.run-outcome')).toContainText('已停止');
+  await expect(page.locator('.run-error')).toHaveCount(0);
+});
+
+test('a server shutdown is shown as a stopped run rather than a successful completion', async ({ page }) => {
+  const fixture = await workspace(page);
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  const emit = await startReviewTurn(page, fixture);
+  emit('run.idle', { idle: true });
+  emit('run.finished', { success: false, stopped: true, endReason: 'server_shutdown' });
+  await expect(page.locator('.run-warning')).toHaveCount(0);
+  await expect(page.locator('.run-outcome')).toContainText('服务关闭，本轮已停止');
+  await page.reload();
+  await expect(page.locator('.run-outcome')).toContainText('服务关闭，本轮已停止');
+  expect(fixture.commands.filter(command => command.type === 'chat.abort')).toHaveLength(0);
+});
 
 test('conversation streaming preserves code and table DOM, scroll and copy feedback', async ({ page }) => {
   const fixture = await workspace(page);
@@ -1119,6 +1170,72 @@ test('permission menu and full-access confirmation fit small screens and keep mo
   await expect(permissions).toHaveText('标准权限');
 });
 
+test('Codex host configuration stays simple and exposes only supported project options', async ({ page }, testInfo) => {
+  const fixture = await workspace(page);
+  await page.getByRole('button', { name: '工作台设置' }).click();
+  await page.getByRole('button', { name: '添加模型', exact: true }).click();
+  await page.getByRole('textbox', { name: '模型名称', exact: true }).fill('我的 Codex');
+  await page.getByRole('combobox', { name: '执行引擎' }).selectOption('codex');
+  await expect(page.getByLabel('使用自定义 Responses 网关')).not.toBeChecked();
+  await expect(page.getByLabel('Responses 网关地址', { exact: true })).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath('codex-host-settings.png'), fullPage: true });
+  await page.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect.poll(() => fixture.profiles.find(profile => profile.name === '我的 Codex')?.engine).toBe('codex');
+  await page.getByRole('tab', { name: '日常默认', exact: true }).click();
+  await expect(page.getByRole('option', { name: '我的 Codex · Codex（仅项目）' })).toBeDisabled();
+  await page.getByRole('button', { name: '关闭设置' }).click();
+  await page.getByRole('button', { name: '模型与推理强度' }).click();
+  await page.getByRole('menuitemradio', { name: /我的 Codex/ }).click();
+  await expect(page.locator('.topbar-title')).toContainText('Codex');
+  await page.getByRole('button', { name: '模型与推理强度' }).click();
+  await expect(page.getByRole('menuitemradio', { name: /^Max / })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await page.getByRole('combobox', { name: '消息输入' }).fill('检查项目，暂时不要修改');
+  await page.getByRole('button', { name: '发送消息' }).click();
+  await expect.poll(() => fixture.commands.find(command => command.type === 'chat.send')).toMatchObject({ effort: 'default' });
+  expect(fixture.sessions.find(session => session.id === 'new')?.lastProfile).toBe('我的 Codex');
+  expect(fixture.errors).toEqual([]);
+});
+
+test('Codex gateway credentials remain masked and changing providers requires confirmation', async ({ page }, testInfo) => {
+  const fixture = await workspace(page);
+  await page.getByRole('button', { name: '工作台设置' }).click();
+  await page.getByRole('button', { name: '添加模型', exact: true }).click();
+  await page.getByRole('textbox', { name: '模型名称', exact: true }).fill('Codex 网关');
+  await page.getByRole('combobox', { name: '执行引擎' }).selectOption('codex');
+  await page.getByLabel('使用自定义 Responses 网关').check();
+  await page.getByLabel('模型 ID（留空跟随主机配置）').fill('endpoint-test');
+  await page.getByLabel('Responses 网关地址', { exact: true }).fill('https://gateway.example/v1');
+  await page.getByLabel('API Key', { exact: true }).fill('test-key-only');
+  await page.getByRole('button', { name: '保存模型', exact: true }).click();
+  await page.locator('.connection-profile', { hasText: 'Codex 网关' }).getByRole('button', { name: '编辑', exact: true }).click();
+  await expect(page.getByLabel('API Key', { exact: true })).toHaveValue('');
+  await expect(page.getByLabel('模型 ID（留空跟随主机配置）')).toHaveValue('endpoint-test');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({ path: testInfo.outputPath('codex-gateway-mobile.png'), fullPage: true });
+  await page.getByLabel('使用自定义 Responses 网关').uncheck();
+  await expect(page.getByRole('button', { name: '保存模型', exact: true })).toBeDisabled();
+  await page.getByLabel('我知道修改服务地址可能将已有上下文发送给新的服务商').check();
+  await page.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect.poll(() => fixture.profiles.find(profile => profile.name === 'Codex 网关')?.environment.map(field => field.key)).toEqual(['CODEX_MODEL']);
+  expect(fixture.errors).toEqual([]);
+});
+
+test('Codex bound conversations require a new conversation when switching engines', async ({ page }) => {
+  const fixture = await workspace(page);
+  fixture.profiles.push({ name: 'Codex 项目', engine: 'codex', environment: [] });
+  Object.assign(fixture.sessions.find(session => session.id === 'review')!, { engine: 'codex', lastProfile: 'Codex 项目' });
+  await page.reload();
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  await expect(page.getByRole('button', { name: '模型与推理强度' })).toContainText('Codex 项目');
+  await page.getByRole('button', { name: '模型与推理强度' }).click();
+  await page.getByRole('menuitemradio', { name: '默认模型', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: '切换执行引擎' })).toBeVisible();
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await expect(page.getByRole('button', { name: '模型与推理强度' })).toContainText('Codex 项目');
+  expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
+});
+
 test('model setup uses name and env; all conversations open with the project defaults', async ({ page }, testInfo) => {
   const fixture = await workspace(page);
   await page.getByRole('button', { name: '工作台设置' }).click();
@@ -1435,6 +1552,92 @@ test('deleting the final model leaves history available and asks for configurati
   await expect(page.getByRole('button', { name: '模型与推理强度' })).toHaveText('选择模型');
   await expect(page.getByRole('button', { name: '发送消息' })).toBeDisabled();
   await expect(page.locator('.message')).toHaveCount(messages);
+});
+
+test('exports saved Markdown from a session menu without changing selection or calling the model', async ({ page }) => {
+  const fixture = await workspace(page);
+  const heading = await page.locator('.topbar-title strong').textContent();
+  const body = '# 完整会话\n\n' + Array.from({ length: 720 }, (_, index) => `## ${index + 1}. ${index % 2 ? '助手' : '用户'}\n\n正文 ${index}\n\n`).join('');
+  let requests = 0;
+  await page.route('**/api/sessions/review/export', async route => {
+    requests += 1;
+    await route.fulfill({ contentType: 'text/markdown; charset=utf-8', headers: { 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent('会话-dev-2026-11-29.md')}` }, body });
+  });
+  await page.getByRole('button', { name: '会话操作：新会话', exact: true }).click();
+  await expect(page.getByRole('menuitem', { name: '导出 Markdown' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '会话操作：梳理会话与流式消息流程' }).click();
+  const download = page.waitForEvent('download');
+  await page.getByRole('menuitem', { name: '导出 Markdown' }).click();
+  const result = await download;
+  expect(result.suggestedFilename()).toBe('会话-dev-2026-11-29.md');
+  expect(await readFile((await result.path())!, 'utf8')).toBe(body);
+  await expect(page.locator('.export-notice')).toContainText('其他 AI');
+  await expect(page.locator('.topbar-title strong')).toHaveText(heading!);
+  expect(requests).toBe(1);
+  expect(fixture.commands.filter(command => command.type === 'chat.send')).toHaveLength(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test('history exports prevent duplicate downloads, support cancellation and show failures without closing history', async ({ page }) => {
+  await workspace(page);
+  let release: () => void = () => {};
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let requests = 0;
+  let downloads = 0;
+  page.on('download', () => downloads += 1);
+  await page.route('**/api/sessions/review/export', async route => {
+    requests += 1;
+    await pending;
+    await route.fulfill({ contentType: 'text/markdown', body: '# cancelled' }).catch(() => {});
+  });
+  await page.getByRole('button', { name: '历史会话', exact: true }).click();
+  const history = page.getByRole('dialog', { name: '历史会话', exact: true });
+  await history.getByRole('button', { name: '会话操作：梳理会话与流式消息流程' }).click();
+  await page.getByRole('menuitem', { name: '导出 Markdown' }).click();
+  await expect(history.locator('.export-notice')).toContainText('正在导出');
+  await history.getByRole('button', { name: '会话操作：梳理会话与流式消息流程' }).click();
+  await expect(page.getByRole('menuitem', { name: '正在导出…' })).toBeDisabled();
+  await expect(page.getByRole('menuitem', { name: '创建分支' })).toBeDisabled();
+  await expect(page.getByRole('menuitem', { name: '删除会话' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await history.getByRole('button', { name: '取消导出' }).click();
+  release();
+  await expect(history.locator('.export-notice')).toContainText('已取消');
+  expect(requests).toBe(1);
+  expect(downloads).toBe(0);
+  await page.route('**/api/sessions/review/export', route => route.fulfill({ status: 404, json: { error: '会话历史记录已被清理' } }));
+  await history.getByRole('button', { name: '会话操作：梳理会话与流式消息流程' }).click();
+  await page.getByRole('menuitem', { name: '导出 Markdown' }).click();
+  await expect(history.getByRole('alert')).toHaveText(/已被清理/);
+  expect(downloads).toBe(0);
+});
+
+test('export stays disabled while the session is running', async ({ page }) => {
+  const fixture = await workspace(page);
+  await page.getByRole('button', { name: '梳理会话与流式消息流程', exact: true }).click();
+  await startReviewTurn(page, fixture);
+  await page.getByRole('button', { name: '会话操作：梳理会话与流式消息流程' }).click();
+  await expect(page.getByRole('menuitem', { name: '导出 Markdown' })).toBeDisabled();
+  await expect(page.getByText('请等待回复结束或停止任务后再导出')).toBeVisible();
+});
+
+test('export menu and feedback fit a dark mobile viewport', async ({ page }, testInfo) => {
+  await workspace(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.route('**/api/sessions/review/export', route => route.fulfill({ contentType: 'text/markdown', body: '# 可上传的正文\n\n你好' }));
+  await page.getByRole('button', { name: '打开侧栏' }).click();
+  await expect(page.locator('.sidebar-seat')).toHaveCSS('transform', 'matrix(1, 0, 0, 1, 0, 0)');
+  await page.getByRole('button', { name: '会话操作：梳理会话与流式消息流程' }).click();
+  await expect(page.getByRole('menuitem', { name: '导出 Markdown' })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('export-menu-mobile.png') });
+  const download = page.waitForEvent('download');
+  await page.getByRole('menuitem', { name: '导出 Markdown' }).click();
+  await download;
+  await expect(page.locator('.export-notice')).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath('export-feedback-mobile.png') });
 });
 
 test('session actions live in one accessible menu with keyboard and right-click support', async ({ page }, testInfo) => {

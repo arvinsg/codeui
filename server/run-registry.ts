@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { DisplayMessage, PermissionRequest, RunEvent, RunEventPayload, RunEventType, RunSnapshot } from '../shared/types.js';
+import type { DisplayMessage, PermissionRequest, RunEndReason, RunEvent, RunEventPayload, RunEventType, RunSnapshot } from '../shared/types.js';
 import { applyMessageEvent } from '../shared/message-state.js';
 
 export type PermissionDecision = {
@@ -23,6 +23,8 @@ export type ChatRun = {
   messages: DisplayMessage[];
   error?: string;
   success?: boolean;
+  endReason?: RunEndReason;
+  idleWarning: boolean;
   pending: Map<string, PendingPermission>;
   query: { interrupt(): Promise<void>; close?(): void } | null;
   abortController: AbortController;
@@ -61,7 +63,7 @@ export class RunRegistry {
   }
 
   start(sessionId: string, requestId?: string): ChatRun {
-    if (this.reservedSessionIds.has(sessionId)) throw new Error('当前会话正在 Fork 或删除，请稍后重试');
+    if (this.reservedSessionIds.has(sessionId)) throw new Error('当前会话正在导出、创建分支或删除，请稍后重试');
     const current = this.runs.get(sessionId);
     if (current?.isRunning) throw new Error('当前会话已有任务在运行');
     if (this.listRunning().length >= this.maxConcurrent) throw new Error(`最多同时运行 ${this.maxConcurrent} 个任务，请等待其他任务结束`);
@@ -79,6 +81,7 @@ export class RunRegistry {
       abortController: new AbortController(),
       aborted: false,
       lastActivity: Date.now(),
+      idleWarning: false,
     };
     this.runs.set(sessionId, run);
     return run;
@@ -98,7 +101,7 @@ export class RunRegistry {
 
   snapshot(sessionId: string): RunSnapshot | null {
     const run = this.runs.get(sessionId);
-    return run ? { runId: run.runId, requestId: run.requestId, isRunning: run.isRunning, lastSeq: run.seq, messages: run.messages, permissions: [...run.pending.values()].map(item => item.request), error: run.error, ...(!run.isRunning ? { success: run.success, ...(run.aborted ? { stopped: true } : {}) } : {}) } : null;
+    return run ? { runId: run.runId, requestId: run.requestId, isRunning: run.isRunning, lastSeq: run.seq, messages: run.messages, permissions: [...run.pending.values()].map(item => item.request), error: run.error, idleWarning: run.idleWarning, ...(!run.isRunning ? { success: run.success, endReason: run.endReason, ...(run.aborted ? { stopped: true } : {}) } : {}) } : null;
   }
 
   listRunning(): Array<RunSnapshot & { sessionId: string }> {
@@ -108,9 +111,10 @@ export class RunRegistry {
   }
 
   emit<T extends RunEventType>(run: ChatRun, type: T, payload: RunEventPayload[T]): RunEvent<T> {
+    if (type !== 'run.idle') this.recordActivity(run);
     run.seq += 1;
-    run.lastActivity = Date.now();
     const event = { sessionId: run.sessionId, runId: run.runId, seq: run.seq, type, payload } as RunEvent<T>;
+    if (type === 'run.idle') run.idleWarning = (payload as RunEventPayload['run.idle']).idle;
     run.messages = applyMessageEvent(run.messages, event);
     run.events.push(event);
     const sizes = this.eventSizes.get(run) || { bytes: 0, sizes: [] };
@@ -123,13 +127,26 @@ export class RunRegistry {
     return event;
   }
 
+  recordActivity(run: ChatRun): void {
+    if (!run.isRunning || run.aborted) return;
+    run.lastActivity = Date.now();
+    if (run.idleWarning) this.emit(run, 'run.idle', { idle: false });
+  }
+
+  warnIfIdle(run: ChatRun): void {
+    if (!run.isRunning || run.aborted || run.pending.size || run.idleWarning || Date.now() - run.lastActivity < 15 * 60_000) return;
+    this.emit(run, 'run.idle', { idle: true });
+  }
+
   finish(run: ChatRun, success: boolean, error?: string): void {
     if (!run.isRunning) return;
     this.cancelPending(run, '当前任务已结束');
     run.isRunning = false;
+    run.idleWarning = false;
     run.error = error;
-    run.success = success;
-    this.emit(run, 'run.finished', { success, ...(error ? { error } : {}), ...(run.aborted ? { stopped: true } : {}) });
+    run.success = success && !run.aborted;
+    run.endReason ??= run.aborted ? 'user_stopped' : run.success ? 'completed' : 'failed';
+    this.emit(run, 'run.finished', { success: run.success, endReason: run.endReason, ...(error ? { error } : {}), ...(run.aborted ? { stopped: true } : {}) });
     run.query = null;
     const sessionId = run.sessionId;
     const timer = setTimeout(() => this.forget(sessionId), COMPLETED_RETENTION_MS);

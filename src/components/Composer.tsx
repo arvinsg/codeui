@@ -6,7 +6,7 @@ import type { ModelProfile, PermissionMode } from '../../shared/types';
 import { useComposerCompletion } from './useComposerCompletion';
 
 const EFFORT_OPTIONS = [
-  { id: 'default', label: '默认强度', description: '跟随模型与 Claude CLI 设置' },
+  { id: 'default', label: '默认强度', description: '跟随模型与 Agent 设置' },
   { id: 'low', label: 'Low', description: '更快响应，较少推理' },
   { id: 'medium', label: 'Medium', description: '速度与推理深度均衡' },
   { id: 'high', label: 'High', description: '适合复杂编码任务' },
@@ -76,13 +76,13 @@ export function Composer({ value, onChange, profiles, profile, effort, permissio
         <div className="composer-toolbar">
           <div className="composer-options">
             <SelectMenu
-              triggerLabel={`${profile || '选择模型'}${profiles.find(option => option.name === profile)?.engine === 'antigravity' ? ' · Antigravity' : ''}${effort !== 'default' ? ` · ${selectedEffort?.label || effort}` : ''}`}
+              triggerLabel={`${profile || '选择模型'}${selectedProfile?.engine === 'codex' ? ' · Codex' : selectedProfile?.engine === 'antigravity' ? ' · Antigravity' : ''}${effort !== 'default' ? ` · ${selectedEffort?.label || effort}` : ''}`}
               triggerIcon={<Cpu size={15} />}
               title="模型与推理强度"
               selected={{ profile, effort }}
               groups={[
-                { id: 'profile', title: '模型', options: profiles.map(option => ({ id: option.name, label: option.name, ...(option.engine === 'antigravity' ? { badge: 'Antigravity' } : {}) })) },
-                ...(profiles.find(option => option.name === profile)?.engine === 'antigravity' ? [] : [{ id: 'effort', title: '推理强度', options: EFFORT_OPTIONS }]),
+                { id: 'profile', title: '模型', options: profiles.filter(option => !daily || option.engine !== 'codex').map(option => ({ id: option.name, label: option.name, ...(option.engine === 'codex' ? { badge: 'Codex' } : option.engine === 'antigravity' ? { badge: 'Antigravity' } : {}) })) },
+                ...(selectedProfile?.engine === 'antigravity' ? [] : [{ id: 'effort', title: '推理强度', options: EFFORT_OPTIONS.filter(option => selectedProfile?.engine !== 'codex' || option.id !== 'max') }]),
               ]}
               onSelect={(group, option) => {
                 if (group === 'profile') onProfileChange(option);
@@ -101,6 +101,8 @@ export function Composer({ value, onChange, profiles, profile, effort, permissio
       </div>
       <div className={`composer-hint ${running ? 'running-hint' : ''}`}><span>{sending ? '正在等待服务端确认…' : !connected ? '连接中断 · 草稿已保留' : running ? '正在执行 · 停止后可继续发送' : 'Enter 发送 · Shift + Enter 换行'}</span><span>{running ? '模型与权限切换在下一轮生效' : daily ? '' : '/ 技能 · @ 文件与目录'}</span></div>
       {!daily && selectedProfile?.engine === 'antigravity' && selectedProfile.connection === 'openai' && <p className="composer-capability-note" role="note">当前为内置转换模式，不提供原生 Google 搜索；其他可用工具保持不变。</p>}
+      {!daily && selectedProfile?.engine === 'antigravity' && selectedProfile.connection === 'openai-direct' && <p className="composer-capability-note" role="note">OpenAI 兼容直连，不使用内置转换；Google 原生搜索等专有能力需另行验证。</p>}
+      {!daily && selectedProfile?.engine === 'codex' && <p className="composer-capability-note" role="note">Codex 原生 Agent · 标准权限使用项目写入沙箱；计划模式为只读。暂不支持 / 命令或桌面专属工具。</p>}
     </div>
   );
 }

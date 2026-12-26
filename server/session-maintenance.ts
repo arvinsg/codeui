@@ -22,7 +22,7 @@ export async function synchronizeSessionStorage(store: AppStore, runs: RunRegist
   for (const session of discovered) references?.add(session.id);
   const removed = store.pruneMissingSessions(session => {
     if (runs.isBusy(session.id)) return false;
-    if (session.engine === 'antigravity') {
+    if (session.engine === 'antigravity' || session.engine === 'codex') {
       if (!agentAvailable || !session.cliSessionId || !/^[a-zA-Z0-9_-]{1,200}$/.test(session.id)) return false;
       return definitelyMissing(path.join(config.agentDirectory, session.id));
     }

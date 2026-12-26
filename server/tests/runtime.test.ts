@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { query, type SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import { query, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { AgentRuntime as ClaudeRuntime } from '../runtime.js';
 import { RunRegistry } from '../run-registry.js';
 import { AppStore } from '../store.js';
@@ -15,6 +15,7 @@ vi.mock('../transcript.js', async importOriginal => ({ ...await importOriginal<t
 
 const stores: AppStore[] = [];
 const directories: string[] = [];
+const completed = { type: 'result', subtype: 'success', is_error: false, result: '' } as SDKMessage;
 afterEach(() => { for (const store of stores.splice(0)) store.close(); directories.splice(0).forEach(directory => fs.rmSync(directory, { recursive: true, force: true })); vi.clearAllMocks(); });
 
 function setup() {
@@ -37,6 +38,21 @@ function savedTranscript() {
 }
 
 describe('Claude runtime lifecycle', () => {
+  it('marks submitted text as human input even when the user pastes a task notification', async () => {
+    const { runtime, runs, input } = setup();
+    const text = '<task-notification><task-id>pasted</task-id><status>stopped</status></task-notification>';
+    const submitted: SDKUserMessage[] = [];
+    vi.mocked(query).mockImplementation(({ prompt }) => (async function* () {
+      if (typeof prompt !== 'string') for await (const message of prompt) submitted.push(message);
+      yield completed;
+    })() as ReturnType<typeof query>);
+    runtime.execute({ ...input, text });
+    await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]).toMatchObject({ origin: { kind: 'human' }, message: { role: 'user', content: text } });
+    expect(runs.snapshot(input.sessionId)?.messages?.[0].blocks[0]).toMatchObject({ text });
+  });
+
   it('discovers commands on a real run, refreshes the list, and renders local command output', async () => {
     const { runtime, runs, input, store, profile, configuration } = setup();
     const submitted: string[] = [];
@@ -44,6 +60,7 @@ describe('Claude runtime lifecycle', () => {
       if (typeof prompt !== 'string') for await (const message of prompt) submitted.push(String(message.message.content));
       yield { type: 'system', subtype: 'local_command_output', uuid: '00000000-0000-4000-8000-000000000001', session_id: input.sessionId, content: '检查已完成' } as SDKMessage;
       yield { type: 'system', subtype: 'commands_changed', commands: [{ name: 'explain', description: '解释', argumentHint: '' }] } as SDKMessage;
+      yield completed;
     })(), { supportedCommands: async () => [{ name: 'review', description: '检查', argumentHint: '<file>' }] }) as ReturnType<typeof query>);
     runtime.execute({ ...input, text: '/review src' });
     await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
@@ -82,7 +99,7 @@ describe('Claude runtime lifecycle', () => {
     expect(store.getSession(input.sessionId)?.jsonlPath).toBe(file);
   });
 
-  it('stops a silent task but never times out while waiting for user approval', async () => {
+  it('warns about silence without stopping a task and never warns while waiting for approval', async () => {
     vi.useFakeTimers();
     try {
       const { runtime, input, runs } = setup();
@@ -94,19 +111,23 @@ describe('Claude runtime lifecycle', () => {
       const decision = runs.requestPermission(run, 'tool', 'Bash', { command: 'pwd' });
       await vi.advanceTimersByTimeAsync(20 * 60_000);
       expect(run.isRunning).toBe(true);
+      expect(run.idleWarning).toBe(false);
       const request = run.pending.keys().next().value!;
       runtime.respondPermission(input.sessionId, request, { allow: true });
       await decision;
       await vi.advanceTimersByTimeAsync(15 * 60_000);
-      expect(run.isRunning).toBe(false);
-      expect(run.error).toContain('15 分钟没有响应');
+      expect(run.isRunning).toBe(true);
+      expect(run.idleWarning).toBe(true);
+      expect(run.error).toBeUndefined();
+      await runtime.abort(input.sessionId);
+      expect(run.endReason).toBe('user_stopped');
     } finally { vi.useRealTimers(); }
   });
 
   it('keeps a frozen run when its profile is removed and uses defaults for a subsequent stale selection', async () => {
     const { configuration, runtime, runs, input, store } = setup();
     configuration.saveProfile({ name: 'temporary', env: { ANTHROPIC_BASE_URL: 'https://temporary.example', ANTHROPIC_MODEL: 'temporary-model' } });
-    vi.mocked(query).mockImplementation(() => (async function* () {})() as ReturnType<typeof query>);
+    vi.mocked(query).mockImplementation(() => (async function* () { yield completed; })() as ReturnType<typeof query>);
     runtime.execute({ ...input, profile: 'temporary' });
     configuration.deleteProfile('temporary');
     await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
@@ -124,8 +145,8 @@ describe('Claude runtime lifecycle', () => {
     const runtime = new ClaudeRuntime(store, runs, configuration);
     let finish = () => {};
     const pending = new Promise<void>(resolve => { finish = resolve; });
-    vi.mocked(query).mockImplementationOnce(() => (async function* () { await pending; })() as ReturnType<typeof query>);
-    vi.mocked(query).mockImplementation(() => (async function* () {})() as ReturnType<typeof query>);
+    vi.mocked(query).mockImplementationOnce(() => (async function* () { await pending; yield completed; })() as ReturnType<typeof query>);
+    vi.mocked(query).mockImplementation(() => (async function* () { yield completed; })() as ReturnType<typeof query>);
     runtime.execute(input);
     await Promise.resolve();
     const first = vi.mocked(query).mock.calls[0][0].options!;
@@ -154,7 +175,7 @@ describe('Claude runtime lifecycle', () => {
     const daily = store.createSession(null, {}, undefined, path.join(directory, 'session'));
     expect(() => runtime.execute({ ...input, sessionId: daily.id, permissionMode: 'bypassPermissions', confirmFullAccess: true })).toThrow('无工具问答');
     expect(query).not.toHaveBeenCalled();
-    vi.mocked(query).mockImplementation(() => (async function* () {})() as ReturnType<typeof query>);
+    vi.mocked(query).mockImplementation(() => (async function* () { yield completed; })() as ReturnType<typeof query>);
     runtime.execute({ ...input, sessionId: daily.id });
     await vi.waitFor(() => expect(runs.snapshot(daily.id)?.isRunning).toBe(false));
     const options = vi.mocked(query).mock.calls[0][0].options!;
@@ -186,7 +207,7 @@ describe('Claude runtime lifecycle', () => {
     expect(await pending).toMatchObject({ hookSpecificOutput: { permissionDecision: 'allow', updatedInput: { answers: { '选择哪个方案？': '方案 B' } } } });
     await runtime.abort(input.sessionId);
     store.setTranscriptPath(input.sessionId, savedTranscript());
-    vi.mocked(query).mockImplementation(() => (async function* () {})() as ReturnType<typeof query>);
+    vi.mocked(query).mockImplementation(() => (async function* () { yield completed; })() as ReturnType<typeof query>);
     runtime.execute(input);
     await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
     expect(vi.mocked(query).mock.calls[1][0].options).toMatchObject({ resume: input.sessionId, permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true });
