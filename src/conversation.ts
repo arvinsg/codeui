@@ -18,11 +18,11 @@ export function turnPresentation(messages: DisplayMessage[]) {
   let lastProcess = -1;
   let lastText = -1;
   blocks.forEach((block, index) => {
-    if (block.kind !== 'text') lastProcess = index;
-    else if (block.text.trim()) lastText = index;
+    if (block.kind === 'tool') lastProcess = index;
+    else if (block.kind === 'image' || block.text.trim()) lastText = index;
   });
   const finalStart = lastText > lastProcess ? lastProcess + 1 : lastText;
-  return { tools, finalIds: new Set(blocks.slice(Math.max(0, finalStart)).filter(block => block.kind === 'text').map(block => block.id)) };
+  return { tools, finalIds: new Set(blocks.slice(Math.max(0, finalStart)).filter(block => block.kind === 'text' || block.kind === 'image').map(block => block.id)) };
 }
 
 export function runningDescription(view: SessionViewState): string {

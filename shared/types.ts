@@ -59,6 +59,19 @@ export type TextBlock = {
   text: string;
 };
 
+export type ImageAttachmentRef = {
+  id: string;
+  mimeType: string;
+};
+
+export type ImageBlock = {
+  id: string;
+  kind: 'image';
+  attachmentId: string;
+  mimeType: string;
+  alt?: string;
+};
+
 export type ToolBlock = {
   id: string;
   kind: 'tool';
@@ -70,7 +83,7 @@ export type ToolBlock = {
   status: 'running' | 'complete' | 'error' | 'stopped';
 };
 
-export type DisplayBlock = TextBlock | ToolBlock;
+export type DisplayBlock = TextBlock | ImageBlock | ToolBlock;
 
 export type DisplayMessage = {
   id: string;
@@ -134,6 +147,7 @@ export type RunEvent<T extends RunEventType = RunEventType> = {
 export type ChatSendInput = RunSelection & {
   sessionId: string;
   text: string;
+  attachments?: ImageAttachmentRef[];
   title?: string;
 };
 

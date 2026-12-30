@@ -30,7 +30,7 @@ export function applyMessageEvent(messages: DisplayMessage[], event: RunEvent): 
     ? message : { ...message, blocks: [...message.blocks, event.payload.block] });
   if (event.type === 'block.delta') return messages.map(message => message.id !== event.payload.messageId ? message : {
     ...message,
-    blocks: message.blocks.map(block => block.id === event.payload.blockId && block.kind !== 'tool' ? { ...block, text: block.text + event.payload.delta } : block),
+    blocks: message.blocks.map(block => block.id === event.payload.blockId && (block.kind === 'text' || block.kind === 'thinking') ? { ...block, text: block.text + event.payload.delta } : block),
   });
   if (event.type === 'tool.result') return messages.map(message => !message.blocks.some(block => block.kind === 'tool' && block.toolUseId === event.payload.toolUseId) ? message : ({ ...message, blocks: message.blocks.map(block => block.kind === 'tool' && block.toolUseId === event.payload.toolUseId
     ? { ...block, output: event.payload.output, isError: event.payload.isError, status: event.payload.isError ? 'error' : 'complete' } : block) }));

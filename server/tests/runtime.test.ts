@@ -9,6 +9,7 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { ConfigurationStore } from '../configuration.js';
 import { commandCatalog, commandCatalogKey } from '../command-catalog.js';
+import { AttachmentStore } from '../attachments.js';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({ query: vi.fn() }));
 vi.mock('../transcript.js', async importOriginal => ({ ...await importOriginal<typeof import('../transcript.js')>(), findSessionTranscript: vi.fn().mockResolvedValue(null) }));
@@ -38,6 +39,26 @@ function savedTranscript() {
 }
 
 describe('Claude runtime lifecycle', () => {
+  it('sends uploaded image attachments as native Claude image blocks', async () => {
+    const { store, configuration, runs, input } = setup();
+    const root = fs.mkdtempSync(path.join(tmpdir(), 'arvin-runtime-image-'));
+    directories.push(root);
+    const attachments = new AttachmentStore(root);
+    const image = attachments.create(input.sessionId, 'image/png', Buffer.from('89504e470d0a1a0a', 'hex'));
+    const submitted: SDKUserMessage[] = [];
+    vi.mocked(query).mockImplementation(({ prompt }) => (async function* () {
+      if (typeof prompt !== 'string') for await (const message of prompt) submitted.push(message);
+      yield completed;
+    })() as ReturnType<typeof query>);
+    const runtime = new ClaudeRuntime(store, runs, configuration, attachments);
+    runtime.execute({ ...input, text: '请看图', attachments: [{ id: image.id, mimeType: image.mimeType }] });
+    await vi.waitFor(() => expect(runs.snapshot(input.sessionId)?.isRunning).toBe(false));
+    expect(submitted[0].message.content).toMatchObject([
+      { type: 'text', text: '请看图' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png' } },
+    ]);
+  });
+
   it('marks submitted text as human input even when the user pastes a task notification', async () => {
     const { runtime, runs, input } = setup();
     const text = '<task-notification><task-id>pasted</task-id><status>stopped</status></task-notification>';
