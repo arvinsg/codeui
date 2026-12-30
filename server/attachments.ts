@@ -101,6 +101,25 @@ export class AttachmentStore {
     }
   }
 
+  copyTo(sourceSessionId: string, targetSessionId: string): void {
+    if (sourceSessionId === targetSessionId) throw new Error('不能复制到同一个会话');
+    const sourceDirectory = sessionDirectory(this.root, sourceSessionId);
+    const targetDirectory = sessionDirectory(this.root, targetSessionId);
+    if (!fs.existsSync(sourceDirectory)) return;
+    const target = fs.lstatSync(targetDirectory, { throwIfNoEntry: false });
+    if (target?.isSymbolicLink()) throw new Error('附件目录不能为符号链接');
+    fs.mkdirSync(targetDirectory, { recursive: true, mode: 0o700 });
+    for (const entry of fs.readdirSync(sourceDirectory)) {
+      if (!entry.endsWith('.json')) continue;
+      const id = entry.slice(0, -'.json'.length);
+      const attachment = this.get(sourceSessionId, id);
+      const { data: _data, filePath: _filePath, ...metadata } = attachment;
+      metadata.sessionId = targetSessionId;
+      fs.copyFileSync(dataPath(sourceDirectory, id), dataPath(targetDirectory, id), fs.constants.COPYFILE_EXCL);
+      fs.writeFileSync(metadataPath(targetDirectory, id), JSON.stringify(metadata), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    }
+  }
+
   decorateMessages(sessionId: string, messages: DisplayMessage[]): DisplayMessage[] {
     const directory = sessionDirectory(this.root, sessionId);
     let entries: string[];

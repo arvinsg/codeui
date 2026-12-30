@@ -101,6 +101,24 @@ export class AgentRuntime {
 
   async releaseSession(sessionId: string): Promise<void> { await this.codex.release(sessionId); }
 
+  async forkCodexSession(source: SessionRecord, title: string): Promise<SessionRecord> {
+    const settings = this.configuration.resolve(source);
+    if (settings.engine !== 'codex') throw new Error('当前会话不是 Codex 会话，不能创建 Codex 分支');
+    const forked = this.store.createSession(source.projectId, { title, lastProfile: source.lastProfile, lastPermissionMode: source.lastPermissionMode });
+    try {
+      new AgentHistory(source.id).copyTo(forked.id);
+      this.attachments.copyTo(source.id, forked.id);
+      const nativeId = await this.codex.fork(source, settings);
+      this.store.bindEngine(forked.id, 'codex', nativeId);
+      return this.store.getSession(forked.id)!;
+    } catch (error) {
+      new AgentHistory(forked.id).remove();
+      this.attachments.removeSession(forked.id);
+      this.store.deleteSession(forked.id);
+      throw error;
+    }
+  }
+
   private async runQuery(run: ChatRun, input: ChatSendInput & AgentSettings & Omit<PreparedProfile, 'env'>, text: string, session: SessionRecord, environment: NodeJS.ProcessEnv, attachments: StoredImageAttachment[]): Promise<void> {
     let resultError = '';
     const idleTimer = setInterval(() => this.runs.warnIfIdle(run), 30_000);

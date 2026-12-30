@@ -87,6 +87,21 @@ describe('Codex native App Server integration', () => {
     expect((await new AgentHistory(session.id).page(100, 0)).messages.filter(message => message.role === 'user')).toHaveLength(3);
   });
 
+  it('forks a native thread without replaying the full history', async () => {
+    const { runtime, registry, store, session } = setup();
+    runtime.execute({ sessionId: session.id, text: 'first' });
+    await waitFinished(registry, session.id);
+    const source = store.getSession(session.id)!;
+    const forked = await runtime.forkCodexSession(source, '分支');
+    const forkedId = forked.id;
+    expect(forked).toMatchObject({ engine: 'codex', title: '分支', cliSessionId: expect.any(String) });
+    expect(forked.cliSessionId).not.toBe(source.cliSessionId);
+    expect(records().find(entry => entry.method === 'thread/fork').params).toMatchObject({ threadId: source.cliSessionId, excludeTurns: true });
+    const sourceHistory = await new AgentHistory(session.id).page(100, 0);
+    const forkedHistory = await new AgentHistory(forkedId).page(100, 0);
+    expect(forkedHistory.messages).toEqual(sourceHistory.messages.map(message => ({ ...message, sessionId: forkedId })));
+  });
+
   it('accepts notifications received before the turn/start acknowledgement', async () => {
     const { runtime, registry, session } = setup();
     runtime.execute({ sessionId: session.id, text: 'early' });

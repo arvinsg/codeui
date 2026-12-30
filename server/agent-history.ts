@@ -24,6 +24,21 @@ export class AgentHistory {
     const descriptor = fs.openSync(this.file, 'a', 0o600);
     try { fs.writeFileSync(descriptor, messages.map(message => JSON.stringify(message) + '\n').join('')); fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
   }
+  copyTo(sessionId: string): void {
+    const target = new AgentHistory(sessionId);
+    if (!fs.existsSync(this.file)) return;
+    fs.mkdirSync(target.directory, { recursive: true, mode: 0o700 });
+    if (fs.lstatSync(target.file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('Agent 记录不能为符号链接');
+    const content = fs.readFileSync(this.file, 'utf8');
+    const copied = content.split('\n').map(line => {
+      if (!line.trim()) return line;
+      const message = JSON.parse(line) as DisplayMessage;
+      message.sessionId = sessionId;
+      return JSON.stringify(message);
+    }).join('\n');
+    fs.writeFileSync(target.file, copied, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  }
+  remove(): void { fs.rmSync(this.directory, { recursive: true, force: true }); }
   textMessages(signal: AbortSignal): AsyncGenerator<DisplayMessage> {
     return iterateIndexedHistory(this.file, raw => {
       if (typeof raw.id !== 'string' || !Array.isArray(raw.blocks) || !['user', 'assistant'].includes(raw.role)) throw new Error('Agent 聊天记录损坏，请检查服务端备份');
