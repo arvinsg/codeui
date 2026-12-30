@@ -83,7 +83,7 @@ describe('Codex native App Server integration', () => {
     const next = new AgentRuntime(restored, registry, configuration); runtimes.push(next);
     next.execute({ sessionId: session.id, text: 'third' });
     expect((await waitFinished(registry, session.id)).success).toBe(true);
-    expect(records().find(entry => entry.method === 'thread/resume').params.threadId).toBe(nativeId);
+    expect(records().find(entry => entry.method === 'thread/resume').params).toMatchObject({ threadId: nativeId, excludeTurns: true });
     expect((await new AgentHistory(session.id).page(100, 0)).messages.filter(message => message.role === 'user')).toHaveLength(3);
   });
 

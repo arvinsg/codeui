@@ -130,7 +130,7 @@ export class CodexAgents {
       const policy = codexPolicy(settings.permissionMode);
       const threadParams = { cwd: session.projectPath, ...policy, ...(settings.env.CODEX_MODEL ? { model: settings.env.CODEX_MODEL } : {}), config: overrides(settings) };
       if (!connection.threadId) {
-        const result = await client.call(session.cliSessionId ? 'thread/resume' : 'thread/start', { ...threadParams, ...(session.cliSessionId ? { threadId: session.cliSessionId } : {}) });
+        const result = await client.call(session.cliSessionId ? 'thread/resume' : 'thread/start', { ...threadParams, ...(session.cliSessionId ? { threadId: session.cliSessionId, excludeTurns: true } : {}) });
         const nativeId = result.thread?.id;
         if (typeof nativeId !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(nativeId) || (session.cliSessionId && nativeId !== session.cliSessionId)) throw new Error('Codex 原生会话 ID 无效或续聊不匹配；未新建会话替代上下文');
         if (settings.env.CODEX_MODEL && result.model !== settings.env.CODEX_MODEL) throw new Error('Codex 未使用指定模型，已取消发送；不会自动替换模型');
