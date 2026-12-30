@@ -82,7 +82,8 @@ export function userDisplayMessage(raw: RawRecord, sessionId: string): DisplayMe
   const message = raw.message || raw;
   if (message?.role !== 'user') return null;
   const text = visibleUserText(message.content);
-  if (!text) return null;
+  const hasImage = Array.isArray(message.content) && message.content.some((part: RawRecord) => part?.type === 'image');
+  if (!text && !hasImage) return null;
   const fallbackIdentity = createHash('sha256').update(JSON.stringify({
     parentUuid: raw.parentUuid, promptId: raw.promptId, timestamp: raw.timestamp, content: message.content,
   })).digest('hex').slice(0, 16);
@@ -92,7 +93,7 @@ export function userDisplayMessage(raw: RawRecord, sessionId: string): DisplayMe
     sessionId,
     role: 'user',
     createdAt: String(raw.timestamp || ''),
-    blocks: [{ id: `${id}:0`, kind: 'text', text }],
+    blocks: text ? [{ id: `${id}:0`, kind: 'text', text }] : [],
   };
 }
 
@@ -167,7 +168,7 @@ function mergeHistoryMessage(messages: DisplayMessage[], incoming: DisplayMessag
     if (block.kind === 'tool' && replacement.kind === 'tool') {
       return { ...replacement, output: block.output, isError: block.isError, status: block.status };
     }
-    if (block.kind !== 'tool' && replacement.kind !== 'tool') {
+    if ((block.kind === 'text' || block.kind === 'thinking') && (replacement.kind === 'text' || replacement.kind === 'thinking')) {
       return { ...replacement, text: replacement.text || block.text };
     }
     return replacement;

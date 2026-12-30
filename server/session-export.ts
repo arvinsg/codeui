@@ -32,7 +32,7 @@ export function markdownHeader(session: SessionRecord, instance: InstanceIdentit
 
 export function markdownMessage(message: DisplayMessage, turn: number): string | null {
   if (!['user', 'assistant'].includes(message.role)) throw new Error('会话消息角色无效');
-  const text = message.blocks.flatMap(block => block.kind === 'text' && typeof block.text === 'string' && block.text.trim() ? [block.text] : []).join('\n\n');
+    const text = message.blocks.flatMap(block => block.kind === 'text' && typeof block.text === 'string' && block.text.trim() ? [block.text] : []).join('\n\n') || (message.blocks.some(block => block.kind === 'image') ? '[图片附件]' : '');
   if (!text) return null;
   const date = message.createdAt ? new Date(message.createdAt) : null;
   const timestamp = date && Number.isFinite(date.getTime()) ? ` · ${date.toISOString()}` : '';

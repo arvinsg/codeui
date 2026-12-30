@@ -23,7 +23,7 @@ export class CodexProjector {
           block.status = this.run.aborted ? 'stopped' : block.isError ? 'error' : 'complete';
           block.output = (serialize(item.aggregatedOutput ?? item.result ?? item.error ?? item.changes) || block.output || serialize(item)).slice(0, 64_000);
         }
-      } else if (method === 'item/completed') {
+      } else if ((block.kind === 'text' || block.kind === 'thinking') && method === 'item/completed') {
         block.text = item.type === 'reasoning' ? (Array.isArray(item.summary) ? item.summary.map(text).join('\n') : '') || block.text : text(item.text) || block.text;
       }
       this.registry.emit(this.run, 'message.complete', { message: structuredClone(message) });
@@ -33,7 +33,7 @@ export class CodexProjector {
     if (typeof params.itemId !== 'string' || typeof params.delta !== 'string') return;
     if (method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta' || method === 'item/plan/delta') {
       const message = this.ensure({ id: params.itemId, type: method.includes('reasoning') ? 'reasoning' : 'agentMessage' });
-      if (!message || message.blocks[0].kind === 'tool') return;
+      if (!message || (message.blocks[0].kind !== 'text' && message.blocks[0].kind !== 'thinking')) return;
       message.blocks[0].text += params.delta;
       this.registry.emit(this.run, 'block.delta', { messageId: message.id, blockId: message.blocks[0].id, delta: params.delta });
     } else if (method === 'item/commandExecution/outputDelta') {

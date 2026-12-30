@@ -4,12 +4,13 @@ import { createClientId } from './browser-platform';
 import { lastSeqForSubscription, selectSession, sessionReducer, type SessionAction, type SessionsViewState } from './sessionReducer';
 import { notifyAuthenticationRequired } from './auth-events';
 import { pruneSessionViews } from './sessionCache';
-import type { ChatSendInput, ClientCommand, ServerFrame, SessionSummary } from '../shared/types';
+import type { ChatSendInput, ClientCommand, ImageAttachmentRef, ServerFrame, SessionSummary } from '../shared/types';
 
-type PendingSend = { sessionId: string; text: string; resolve: (accepted: boolean) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
+type PendingSend = { sessionId: string; text: string; attachments?: ImageAttachmentRef[]; resolve: (accepted: boolean) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
+type SendInfo = Pick<PendingSend, 'sessionId' | 'text' | 'attachments'>;
 type SendNotice = { requestId: string; message: string };
 
-export function useChatController(sessionId: string | null, onSessionUpdated: (session: SessionSummary) => void, onSendAccepted: (sessionId: string, text: string) => void) {
+export function useChatController(sessionId: string | null, onSessionUpdated: (session: SessionSummary) => void, onSendAccepted: (sessionId: string, text: string, attachments?: ImageAttachmentRef[]) => void) {
   const [state, setState] = useState<SessionsViewState>({});
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState('');
@@ -20,7 +21,7 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
   const sessionIdRef = useRef(sessionId);
   const socketRef = useRef<WebSocket | null>(null);
   const pending = useRef(new Map<string, PendingSend>());
-  const unconfirmed = useRef(new Map<string, { sessionId: string; text: string }>());
+  const unconfirmed = useRef(new Map<string, SendInfo>());
   const loadTickets = useRef(new Map<string, number>());
   const nextLoadTicket = useRef(0);
   const eventQueue = useRef<ServerFrame[]>([]);
@@ -41,7 +42,7 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
     pending.current.delete(requestId);
     unconfirmed.current.delete(requestId);
     setSendNotices(current => { if (current[id]?.requestId !== requestId) return current; const next = { ...current }; delete next[id]; return next; });
-    onSendAccepted(id, request.text);
+    onSendAccepted(id, request.text, request.attachments);
     waiting?.resolve(true);
   }, [onSendAccepted]);
 
@@ -52,7 +53,7 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
     if (request) {
       clearTimeout(request.timer);
       pending.current.delete(requestId);
-      unconfirmed.current.set(requestId, { sessionId: request.sessionId, text: request.text });
+      unconfirmed.current.set(requestId, { sessionId: request.sessionId, text: request.text, attachments: request.attachments });
       request.resolve(false);
     }
     setSendNotices(current => ({ ...current, [known.sessionId]: { requestId, message } }));
@@ -196,7 +197,7 @@ export function useChatController(sessionId: string | null, onSessionUpdated: (s
           setSendNotices(current => ({ ...current, [input.sessionId]: { requestId, message: '发送确认较慢，正在核对任务状态；不会自动重复发送。' } }));
           void reconcileSend(requestId);
         }, 15_000);
-        pending.current.set(requestId, { sessionId: input.sessionId, text: input.text, resolve, reject, timer });
+        pending.current.set(requestId, { sessionId: input.sessionId, text: input.text, attachments: input.attachments, resolve, reject, timer });
         sendCommand({ type: 'chat.send', requestId, ...input });
       });
     } finally {

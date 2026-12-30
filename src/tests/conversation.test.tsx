@@ -86,6 +86,13 @@ describe('bounded code rendering', () => {
     expect(html).not.toContain('hljs-keyword');
   });
 
+  it('keeps Mermaid source visible while the response is streaming', () => {
+    const html = renderToStaticMarkup(<Markdown text={'```mermaid\nflowchart LR\n  A --> B\n```'} streaming />);
+    expect(html).toContain('Mermaid');
+    expect(html).toContain('flowchart LR');
+    expect(html).toContain('显示图表');
+  });
+
   it('highlights registered languages without treating source HTML as markup', () => {
     expect(highlightCode('const value = 1;', 'ts')).toContain('hljs-keyword');
     const html = highlightCode('<img src=x onerror="alert(1)"><script>alert(1)</script>', 'html');

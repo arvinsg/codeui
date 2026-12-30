@@ -13,6 +13,7 @@ import type { PreparedProfile } from './configuration.js';
 import type { SessionRecord, AppStore } from './store.js';
 import type { RunRegistry, ChatRun } from './run-registry.js';
 import type { AgentCheck, AgentSettings, DisplayBlock, PermissionMode, ToolBlock } from '../shared/types.js';
+import type { StoredImageAttachment } from './attachments.js';
 
 export function checkAdminGateway(profile: PreparedProfile, files = [path.join(homedir(), '.gemini/config/admin_settings.json'), '/Library/Application Support/Antigravity/admin_settings.json', '/etc/antigravity/admin_settings.json']): void {
   const protocol = gatewayWireProtocol(profile.connection);
@@ -122,7 +123,7 @@ class AntigravityProjector {
   }
 }
 
-export async function runAntigravity(run: ChatRun, text: string, session: SessionRecord, settings: AgentSettings & PreparedProfile, store: AppStore, registry: RunRegistry): Promise<void> {
+export async function runAntigravity(run: ChatRun, text: string, attachments: StoredImageAttachment[], session: SessionRecord, settings: AgentSettings & PreparedProfile, store: AppStore, registry: RunRegistry): Promise<void> {
   const history = new AgentHistory(session.id);
   const projector = new AntigravityProjector(registry, run);
   let agent: Awaited<ReturnType<typeof openAntigravity>> | undefined;
@@ -189,7 +190,11 @@ export async function runAntigravity(run: ChatRun, text: string, session: Sessio
     }
     if (run.aborted) return;
     registry.emit(run, 'session.bound', { cliSessionId, model: settings.env.AGY_LLM_GATEWAY_MODELS });
-    const result = await agent.client.call('session/prompt', { sessionId: cliSessionId, prompt: [{ type: 'text', text }] }, 0);
+    const prompt = [
+      ...(text ? [{ type: 'text', text }] : []),
+      ...attachments.map(attachment => ({ type: 'image', data: attachment.data.toString('base64'), mimeType: attachment.mimeType })),
+    ];
+    const result = await agent.client.call('session/prompt', { sessionId: cliSessionId, prompt }, 0);
     if (dailyToolError) throw new Error(dailyToolError);
     if (agent.bridgeError()) throw new Error(agent.bridgeError());
     if (!['end_turn', 'max_tokens', 'stop_sequence', 'cancelled'].includes(result.stopReason)) throw new Error('Antigravity 未正常完成任务，请检查网关或模型；未自动重试');

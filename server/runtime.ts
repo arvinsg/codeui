@@ -15,6 +15,7 @@ import { slashCommandName } from '../shared/prompt-input.js';
 import { validatePromptReferences } from './project-files.js';
 import { assertCommandAvailable, commandCatalog, commandCatalogKey } from './command-catalog.js';
 import { CodexAgents } from './codex.js';
+import { AttachmentStore, type StoredImageAttachment } from './attachments.js';
 
 export class AgentRuntime {
   private readonly activeTasks = new Map<string, Promise<void>>();
@@ -24,11 +25,13 @@ export class AgentRuntime {
     private readonly store: AppStore,
     readonly runs: RunRegistry,
     private readonly configuration: ConfigurationStore,
+    private readonly attachments = new AttachmentStore(),
   ) {}
 
   execute(input: ChatSendInput & { requestId?: string }): ChatRun {
     const text = input.text.trim();
-    if (!text) throw new Error('消息不能为空');
+    const attachments = this.attachments.resolve(input.sessionId, input.attachments);
+    if (!text && !attachments.length) throw new Error('消息不能为空');
     if (text.length > 100_000) throw new Error('单条消息不能超过 100,000 个字符');
     const session = this.store.getSession(input.sessionId);
     if (!session) throw new Error('Session not found');
@@ -44,6 +47,7 @@ export class AgentRuntime {
     }
     const { env: environment, ...settings } = this.configuration.resolve(session, input);
     if (settings.engine === 'antigravity') checkAdminGateway({ ...settings, env: environment });
+    if (attachments.length && settings.engine === 'antigravity' && settings.connection !== 'genai') throw new Error('当前 Antigravity 兼容连接暂不支持图片输入，请选择 Gemini 原生直连');
     const run = this.runs.start(session.id, input.requestId);
     try {
       this.store.bindEngine(session.id, settings.engine);
@@ -52,6 +56,11 @@ export class AgentRuntime {
       this.runs.finish(run, false, '无法保存会话信息');
       throw error;
     }
+    this.attachments.bindMessage(attachments, run.runId);
+    const blocks = [
+      ...(text ? [{ id: `${run.runId}:0`, kind: 'text' as const, text }] : []),
+      ...attachments.map((attachment, index) => ({ id: `${run.runId}:image:${index}`, kind: 'image' as const, attachmentId: attachment.id, mimeType: attachment.mimeType })),
+    ];
     this.runs.emit(run, 'run.started', { profile: settings.profile, effort: settings.effort, requestId: input.requestId });
     this.runs.emit(run, 'message.user', {
       message: {
@@ -59,10 +68,10 @@ export class AgentRuntime {
         sessionId: session.id,
         role: 'user',
         createdAt: new Date().toISOString(),
-        blocks: [{ id: `${run.runId}:0`, kind: 'text', text }],
+        blocks,
       },
     });
-    const task = Promise.resolve().then(() => this.runQuery(run, { ...input, ...settings }, text, session, environment)).finally(() => this.activeTasks.delete(session.id));
+    const task = Promise.resolve().then(() => this.runQuery(run, { ...input, ...settings }, text, session, environment, attachments)).finally(() => this.activeTasks.delete(session.id));
     this.activeTasks.set(session.id, task);
     return run;
   }
@@ -92,18 +101,18 @@ export class AgentRuntime {
 
   async releaseSession(sessionId: string): Promise<void> { await this.codex.release(sessionId); }
 
-  private async runQuery(run: ChatRun, input: ChatSendInput & AgentSettings & Omit<PreparedProfile, 'env'>, text: string, session: SessionRecord, environment: NodeJS.ProcessEnv): Promise<void> {
+  private async runQuery(run: ChatRun, input: ChatSendInput & AgentSettings & Omit<PreparedProfile, 'env'>, text: string, session: SessionRecord, environment: NodeJS.ProcessEnv, attachments: StoredImageAttachment[]): Promise<void> {
     let resultError = '';
     const idleTimer = setInterval(() => this.runs.warnIfIdle(run), 30_000);
     idleTimer.unref();
     try {
       if (run.aborted) return;
       if (input.engine === 'codex') {
-        await this.codex.run(run, text, session, { ...input, env: environment }, this.store, this.runs);
+        await this.codex.run(run, text, attachments, session, { ...input, env: environment }, this.store, this.runs);
         return;
       }
       if (input.engine === 'antigravity') {
-        await runAntigravity(run, text, session, { ...input, env: environment }, this.store, this.runs);
+        await runAntigravity(run, text, attachments, session, { ...input, env: environment }, this.store, this.runs);
         return;
       }
       const daily = session.scope === 'daily';
@@ -149,7 +158,10 @@ export class AgentRuntime {
           type: 'user',
           uuid: run.runId as SDKUserMessage['uuid'],
           origin: { kind: 'human' },
-          message: { role: 'user' as const, content: text },
+          message: { role: 'user' as const, content: attachments.length ? [
+            ...(text ? [{ type: 'text' as const, text }] : []),
+            ...attachments.map(attachment => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: attachment.mimeType as 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif', data: attachment.data.toString('base64') } })),
+          ] : text },
           parent_tool_use_id: null,
           timestamp: new Date().toISOString(),
         };

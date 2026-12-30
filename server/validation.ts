@@ -1,4 +1,4 @@
-import type { ClientCommand, PermissionMode, ProjectPreferences, SessionPreferencesInput } from '../shared/types.js';
+import type { ClientCommand, ImageAttachmentRef, PermissionMode, ProjectPreferences, SessionPreferencesInput } from '../shared/types.js';
 
 const object = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('请求必须是一个对象');
@@ -49,11 +49,23 @@ export function parseCommand(value: unknown): ClientCommand {
   const command = object(value);
   const sessionId = string(command.sessionId, '会话 ID');
   if (command.type === 'chat.send') {
-    if (Object.keys(command).some(key => !['type', 'sessionId', 'requestId', 'text', 'title', 'profile', 'effort', 'permissionMode', 'confirmFullAccess'].includes(key))) throw new Error('发送参数包含不支持的字段');
+    if (Object.keys(command).some(key => !['type', 'sessionId', 'requestId', 'text', 'attachments', 'title', 'profile', 'effort', 'permissionMode', 'confirmFullAccess'].includes(key))) throw new Error('发送参数包含不支持的字段');
+    if (typeof command.text !== 'string' || command.text.length > 100_000) throw new Error('消息无效');
+    const attachments = command.attachments === undefined ? undefined : (() => {
+      if (!Array.isArray(command.attachments) || command.attachments.length > 4) throw new Error('图片附件数量无效');
+      const refs = command.attachments.map(value => {
+        const ref = object(value);
+        if (typeof ref.id !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(ref.id) || typeof ref.mimeType !== 'string' || !/^image\/(?:png|jpeg|webp|gif)$/u.test(ref.mimeType)) throw new Error('图片附件参数无效');
+        return { id: ref.id, mimeType: ref.mimeType } satisfies ImageAttachmentRef;
+      });
+      if (new Set(refs.map(ref => ref.id)).size !== refs.length) throw new Error('图片附件不能重复');
+      return refs;
+    })();
+    if (!command.text.trim() && !attachments?.length) throw new Error('消息不能为空');
     if (command.effort !== undefined && (typeof command.effort !== 'string' || !['default', 'low', 'medium', 'high', 'xhigh', 'max'].includes(command.effort))) throw new Error('推理强度无效');
     if (command.permissionMode !== undefined && command.permissionMode !== null && (typeof command.permissionMode !== 'string' || !['default', 'acceptEdits', 'plan', 'bypassPermissions'].includes(command.permissionMode))) throw new Error('权限模式无效');
     if (command.confirmFullAccess !== undefined && typeof command.confirmFullAccess !== 'boolean') throw new Error('完全访问确认必须为布尔值');
-    return { type: 'chat.send', sessionId, requestId: string(command.requestId, '请求 ID'), text: string(command.text, '消息', 100_000), title: command.title === undefined ? undefined : string(command.title, '标题').trim(), profile: command.profile === undefined ? undefined : string(command.profile, '模型名称', 80).trim(), effort: command.effort as string | undefined, permissionMode: command.permissionMode as PermissionMode | null | undefined, confirmFullAccess: command.confirmFullAccess as boolean | undefined };
+    return { type: 'chat.send', sessionId, requestId: string(command.requestId, '请求 ID'), text: command.text, attachments, title: command.title === undefined ? undefined : string(command.title, '标题').trim(), profile: command.profile === undefined ? undefined : string(command.profile, '模型名称', 80).trim(), effort: command.effort as string | undefined, permissionMode: command.permissionMode as PermissionMode | null | undefined, confirmFullAccess: command.confirmFullAccess as boolean | undefined };
   }
   if (command.type === 'chat.abort') return { type: 'chat.abort', sessionId };
   if (command.type === 'chat.subscribe') {

@@ -8,6 +8,7 @@ import type { AppStore, SessionRecord } from './store.js';
 import type { ChatRun, RunRegistry } from './run-registry.js';
 import type { AgentCheck, AgentSettings, PermissionMode } from '../shared/types.js';
 import { slashCommandName } from '../shared/prompt-input.js';
+import type { StoredImageAttachment } from './attachments.js';
 
 type Connection = {
   client: CodexClient;
@@ -99,7 +100,7 @@ export class CodexAgents {
     catch (error) { await this.release(session.id); throw error; }
   }
 
-  async run(run: ChatRun, text: string, session: SessionRecord, settings: AgentSettings & PreparedProfile, store: AppStore, registry: RunRegistry): Promise<void> {
+  async run(run: ChatRun, text: string, attachments: StoredImageAttachment[], session: SessionRecord, settings: AgentSettings & PreparedProfile, store: AppStore, registry: RunRegistry): Promise<void> {
     if (session.scope === 'daily') throw new Error('Codex 当前仅支持项目会话');
     if (slashCommandName(text)) throw new Error('Codex 暂未开放 / 命令，请直接描述任务；不会执行 Claude 或 Antigravity 命令');
     let connection: Connection | undefined;
@@ -176,9 +177,13 @@ export class CodexAgents {
       const history = new AgentHistory(session.id);
       history.append(run.messages.filter(message => message.role === 'user'));
       run.userMessagePersisted = true;
+      const turnInput = [
+        ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+        ...attachments.map(attachment => ({ type: 'localImage', path: attachment.filePath })),
+      ];
       const result = await client.call('turn/start', {
         threadId: connection.threadId,
-        input: [{ type: 'text', text, text_elements: [] }],
+        input: turnInput,
         approvalPolicy: policy.approvalPolicy,
         sandboxPolicy: policy.sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : policy.sandbox === 'read-only' ? { type: 'readOnly', networkAccess: false } : { type: 'workspaceWrite', writableRoots: [session.projectPath], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true },
         ...(settings.env.CODEX_MODEL ? { model: settings.env.CODEX_MODEL } : {}),

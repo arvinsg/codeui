@@ -5,7 +5,7 @@ import { InstanceBadge, useInstanceTitle } from './components/InstanceIdentity';
 import { api } from './api';
 import { ChatView } from './components/ChatView';
 import type { ChatScrollPositions } from './components/useChatScroll';
-import { Composer } from './components/Composer';
+import { Composer, type ComposerAttachment } from './components/Composer';
 import { HistoryDialog } from './components/HistoryDialog';
 import { PermissionPanel } from './components/PermissionPanel';
 import { ProjectDialog } from './components/ProjectDialog';
@@ -21,7 +21,7 @@ import { useSessionExport } from './useSessionExport';
 import { ThemeMenu } from './components/ThemeMenu';
 import { ConfigurationDialog } from './components/ConfigurationDialog';
 import { EngineSwitchDialog } from './components/EngineSwitchDialog';
-import type { AgentSettings, ModelProfile, PermissionMode, Project, RunSelection, SessionSummary, WorkspaceScope } from '../shared/types';
+import type { AgentSettings, ImageAttachmentRef, ModelProfile, PermissionMode, Project, RunSelection, SessionSummary, WorkspaceScope } from '../shared/types';
 import { draftSession, draftSessionId, isLocalDraft, visibleConversation } from './conversationDraft';
 import { activeRunSelection, composerSettings, type ComposerSelection } from './runSelection';
 import { compareSessions } from '../shared/session-order';
@@ -64,6 +64,7 @@ export default function App() {
   const [drafts, setDrafts] = useState<Record<string, string>>(() => {
     try { const value = JSON.parse(sessionStorage.getItem('arvin-drafts') || '{}'); return value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).filter(([, draft]) => typeof draft === 'string')) as Record<string, string> : {}; } catch { return {}; }
   });
+  const [imageDrafts, setImageDrafts] = useState<Record<string, ComposerAttachment[]>>({});
   const [projectDialog, setProjectDialog] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<SessionSummary | null>(null);
@@ -129,8 +130,18 @@ export default function App() {
   const onSessionUpdated = useCallback((updated: SessionSummary) => {
     setAllSessions(current => current.map(session => session.id === updated.id ? { ...session, ...updated, pinned: session.pinned } : session).sort(compareSessions));
   }, []);
-  const onSendAccepted = useCallback((id: string, text: string) => {
+  const onSendAccepted = useCallback((id: string, text: string, attachments?: ImageAttachmentRef[]) => {
     setDrafts(current => ({ ...current, [id]: current[id]?.trim() === text ? '' : current[id] }));
+    if (attachments?.length) {
+      setImageDrafts(current => {
+        const pending = current[id];
+        if (!pending || pending.length !== attachments.length) return current;
+        pending.forEach(attachment => URL.revokeObjectURL(attachment.previewUrl));
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
+    }
   }, []);
   const chat = useChatController(newConversation ? null : sessionId, onSessionUpdated, onSendAccepted);
   useEffect(() => {
@@ -363,14 +374,15 @@ export default function App() {
   const send = async () => {
     if (!sessionId || !selectedSession || sendingRequests.current.has(sessionId)) return;
     const text = (drafts[sessionId] || '').trim();
-    if (!text) return;
+    const draftImages = imageDrafts[sessionId] || [];
+    if (!text && !draftImages.length) return;
     sendingRequests.current.add(sessionId);
     setPreparingIds(current => new Set([...current, sessionId]));
     const selected = { ...selection };
     let targetId = sessionId;
     if (newConversation) setCreating(true);
     try {
-      const title = selectedSession.title === '新会话' ? text.replace(/\s+/g, ' ').slice(0, 48) : undefined;
+      const title = selectedSession.title === '新会话' ? (text || '图片消息').replace(/\s+/g, ' ').slice(0, 48) : undefined;
       let pending;
       do {
         pending = preferenceSaves.current.get(sessionId);
@@ -388,12 +400,14 @@ export default function App() {
         configurationRevision.current += 1;
         setAllSessions(current => [created, ...current.filter(session => session.id !== targetId)].sort(compareSessions));
         setDrafts(current => { const next = { ...current, [targetId]: current[sessionId] ?? text }; delete next[sessionId]; return next; });
+        setImageDrafts(current => { const next = { ...current, [targetId]: current[sessionId] || draftImages }; delete next[sessionId]; return next; });
         setSelection(current => current.sessionId === sessionId ? { ...current, sessionId: targetId } : current);
         setSessionId(current => current === sessionId ? targetId : current);
         const previous = selections.current[scope];
         if (previous?.sessionId === sessionId) selections.current[scope] = { ...previous, sessionId: targetId };
       } else if (!fresh.sessions.some(session => session.id === sessionId)) throw new Error('会话不存在或项目已移除');
-      await chat.sendChat({ sessionId: targetId, text, title, ...runSelection });
+      const uploaded = await Promise.all(draftImages.map(attachment => api.uploadAttachment(targetId, attachment.file)));
+      await chat.sendChat({ sessionId: targetId, text, attachments: uploaded, title, ...runSelection });
       setAppError('');
     } catch (cause) { setAppError(cause instanceof Error ? cause.message : String(cause)); }
     finally { sendingRequests.current.delete(sessionId); sendingRequests.current.delete(targetId); setPreparingIds(current => { const next = new Set(current); next.delete(sessionId); next.delete(targetId); return next; }); if (newConversation) setCreating(false); }
@@ -409,6 +423,7 @@ export default function App() {
       key={selectedSession.id}
       projectId={selectedSession.projectId}
       value={drafts[selectedSession.id] || ''} onChange={value => setDrafts(current => ({ ...current, [selectedSession.id]: value }))}
+      attachments={imageDrafts[selectedSession.id] || []} onAttachmentsChange={attachments => setImageDrafts(current => ({ ...current, [selectedSession.id]: attachments }))}
       profiles={profiles} profile={displayedSettings!.profile} effort={displayedSettings!.effort} daily={scope === 'daily'}
       onProfileChange={chooseProfile} onEffortChange={effort => chooseForRun({ effort: effort === selectedSession.effort ? undefined : effort })}
       permissionMode={selection.sessionId === selectedSession.id && Object.hasOwn(selection, 'permissionMode') ? selection.permissionMode : selectedSession.lastPermissionMode} defaultPermissionMode={selectedSession.defaultPermissionMode ?? selectedSession.permissionMode}

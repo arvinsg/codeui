@@ -5,6 +5,7 @@ import { turnPresentation } from '../conversation';
 import { CopyButton } from './CopyButton';
 import { Markdown } from './Markdown';
 import { ToolTimeline } from './ToolCard';
+import { api } from '../api';
 
 type RenderItem = { type: 'block'; block: DisplayBlock; index: number } | { type: 'tools'; tools: ToolBlock[] };
 
@@ -26,6 +27,12 @@ function UserBubble({ text }: { text: string }) {
   return <div className="user-bubble"><div>{long && !expanded ? `${text.slice(0, 480).trimEnd()}…` : text}</div>{long && <button type="button" className="user-expand" onClick={() => setExpanded(value => !value)}>{expanded ? '收起消息' : `展开完整消息（${text.length.toLocaleString()} 字符）`}</button>}</div>;
 }
 
+function MessageImage({ sessionId, attachmentId, alt }: { sessionId: string; attachmentId: string; alt?: string }) {
+  return <a className="message-image" href={api.attachmentUrl(sessionId, attachmentId)} target="_blank" rel="noreferrer" title="打开原图">
+    <img src={api.attachmentUrl(sessionId, attachmentId)} alt={alt || '消息图片'} loading="lazy" />
+  </a>;
+}
+
 function Thinking({ text, running, onInspect }: { text: string; running: boolean; onInspect: () => void }) {
   const [expanded, setExpanded] = useState(false);
   const summary = (running ? text.trimEnd().split('\n').at(-1) : text.trim().split('\n')[0]) || '';
@@ -37,11 +44,11 @@ function Thinking({ text, running, onInspect }: { text: string; running: boolean
 const Message = memo(function Message({ message, running, folded, finalFrom, onInspect }: { message: DisplayMessage; running: boolean; folded: boolean; finalFrom: number; onInspect: () => void }) {
   const items = useMemo(() => itemsFor(message), [message]);
   const text = useMemo(() => message.blocks.flatMap(block => block.kind === 'text' ? [block.text] : []).join('\n\n'), [message]);
-  const visible = message.role === 'user' || !folded || message.blocks.some((block, index) => block.kind === 'text' ? index >= finalFrom : block.kind === 'tool' && block.status !== 'complete');
+  const visible = message.role === 'user' || !folded || message.blocks.some((block, index) => block.kind === 'image' || block.kind === 'text' ? index >= finalFrom : block.kind === 'tool' && block.status !== 'complete');
   const copiedText = folded ? message.blocks.slice(finalFrom).flatMap(block => block.kind === 'text' ? [block.text] : []).join('\n\n') : text;
   return <div className={`message ${message.role}`} data-message-id={message.id} hidden={!visible}>
-    {message.role === 'user' ? <div className="user-blocks">{message.blocks.map(block => block.kind === 'text' ? <UserBubble key={block.id} text={block.text} /> : null)}{text && <div className="user-message-actions"><CopyButton text={text} label="复制消息" iconOnly /></div>}</div> : <div className="assistant-content">
-      {items.map(item => item.type === 'tools' ? <ToolTimeline key={`tools-${item.tools[0].id}`} tools={item.tools} folded={folded} onInspect={onInspect} /> : item.block.kind === 'thinking' ? <div key={item.block.id} hidden={folded}><Thinking text={item.block.text} running={running && message.blocks.at(-1) === item.block} onInspect={onInspect} /></div> : item.block.kind === 'text' ? <div key={item.block.id} hidden={folded && item.index < finalFrom}><Markdown text={item.block.text} streaming={running} /></div> : null)}
+    {message.role === 'user' ? <div className="user-blocks">{message.blocks.map(block => block.kind === 'text' ? <UserBubble key={block.id} text={block.text} /> : block.kind === 'image' ? <MessageImage key={block.id} sessionId={message.sessionId} attachmentId={block.attachmentId} alt={block.alt} /> : null)}{text && <div className="user-message-actions"><CopyButton text={text} label="复制消息" iconOnly /></div>}</div> : <div className="assistant-content">
+      {items.map(item => item.type === 'tools' ? <ToolTimeline key={`tools-${item.tools[0].id}`} tools={item.tools} folded={folded} onInspect={onInspect} /> : item.block.kind === 'thinking' ? <div key={item.block.id} hidden={folded}><Thinking text={item.block.text} running={running && message.blocks.at(-1) === item.block} onInspect={onInspect} /></div> : item.block.kind === 'text' ? <div key={item.block.id} hidden={folded && item.index < finalFrom}><Markdown text={item.block.text} streaming={running} /></div> : item.block.kind === 'image' ? <div key={item.block.id} hidden={folded && item.index < finalFrom}><MessageImage sessionId={message.sessionId} attachmentId={item.block.attachmentId} alt={item.block.alt} /></div> : null)}
       {copiedText && <div className="message-actions"><CopyButton text={copiedText} label="复制回复" /></div>}
     </div>}
   </div>;

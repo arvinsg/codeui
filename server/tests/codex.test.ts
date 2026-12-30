@@ -10,6 +10,7 @@ import { RunRegistry } from '../run-registry.js';
 import { AgentHistory } from '../agent-history.js';
 import { checkCodex, codexPolicy } from '../codex.js';
 import { discoverCommands } from '../command-discovery.js';
+import { AttachmentStore } from '../attachments.js';
 import type { PermissionMode } from '../../shared/types.js';
 
 const original = { directory: config.agentDirectory, cli: config.codexPath, data: config.dataDirectory };
@@ -55,6 +56,19 @@ describe('Codex native App Server integration', () => {
     expect(JSON.stringify(blocks)).toContain('Codex: tools');
     expect(store.getSession(session.id)).toMatchObject({ engine: 'codex', cliSessionId: expect.any(String) });
     expect((await new AgentHistory(session.id).page(100, 0)).messages).toEqual(snapshot.messages);
+  });
+
+  it('passes image attachments to Codex as localImage turn input', async () => {
+    const { runtime, registry, session } = setup();
+    const attachments = new AttachmentStore(directory);
+    const image = attachments.create(session.id, 'image/png', Buffer.from('89504e470d0a1a0a', 'hex'));
+    runtime.execute({ sessionId: session.id, text: '请描述图片', attachments: [{ id: image.id, mimeType: image.mimeType }] });
+    expect((await waitFinished(registry, session.id)).success).toBe(true);
+    const turn = records().find(entry => entry.method === 'turn/start');
+    expect(turn.params.input).toEqual([
+      { type: 'text', text: '请描述图片', text_elements: [] },
+      { type: 'localImage', path: expect.stringContaining(`${image.id}.bin`) },
+    ]);
   });
 
   it('reuses a process for follow-ups and resumes the exact native thread after restart', async () => {

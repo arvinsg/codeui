@@ -29,6 +29,7 @@
     "express": "^4.21.2",
     "highlight.js": "11.12.0",
     "lucide-react": "^0.515.0",
+    "mermaid": "^13.0.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",

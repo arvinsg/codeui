@@ -24,6 +24,7 @@ import { synchronizeSessionStorage } from './session-maintenance.js';
 import { ProjectFiles } from './project-files.js';
 import { commandCatalog, commandCatalogKey } from './command-catalog.js';
 import { discoverCommands } from './command-discovery.js';
+import { AttachmentStore, attachmentLimits } from './attachments.js';
 import type { ServerFrame } from '../shared/types.js';
 import { parseCommand, projectPreferences, sessionPreferences } from './validation.js';
 
@@ -34,7 +35,8 @@ const store = new AppStore();
 const configuration = new ConfigurationStore();
 const auth = new AuthService(() => configuration.auth(), `${config.publicOrigin ? '__Host-' : ''}arvin_session_${config.port}`, Date.now, config.requireAuth);
 const runs = new RunRegistry();
-const runtime = new AgentRuntime(store, runs, configuration);
+const attachments = new AttachmentStore();
+const runtime = new AgentRuntime(store, runs, configuration, attachments);
 const projectFiles = new ProjectFiles();
 const app = express();
 const server = createServer(app);
@@ -62,7 +64,9 @@ app.use((req, res, next) => {
   next();
 });
 app.use('/api', (req, res, next) => {
-  if (['POST', 'PATCH', 'DELETE'].includes(req.method) && req.headers['content-type']?.split(';')[0].trim() !== 'application/json') {
+  const contentType = req.headers['content-type']?.split(';')[0].trim().toLowerCase();
+  const imageUpload = req.method === 'POST' && req.path.match(/^\/sessions\/[a-zA-Z0-9_-]{1,200}\/attachments$/) && contentType?.startsWith('image/');
+  if (['POST', 'PATCH', 'DELETE'].includes(req.method) && contentType !== 'application/json' && !imageUpload) {
     res.status(415).json({ error: '仅接受 application/json 请求' });
     return;
   }
@@ -70,6 +74,29 @@ app.use('/api', (req, res, next) => {
 });
 installAuthentication(app, auth, Boolean(config.publicOrigin), closeUnauthorizedSockets, config.instance);
 installSessionExport(app, store, runs);
+app.post('/api/sessions/:sessionId/attachments', express.raw({ type: 'image/*', limit: `${Math.ceil(attachmentLimits.maxSize / 1024 / 1024)}mb` }), (req, res, next) => {
+  try {
+    const session = store.getSession(req.params.sessionId);
+    if (!session) { res.status(404).json({ error: '会话不存在或所在项目已移除' }); return; }
+    if (!Buffer.isBuffer(req.body)) throw new Error('图片内容无效');
+    const mimeType = req.headers['content-type']?.split(';')[0].trim().toLowerCase() || '';
+    const metadata = attachments.create(session.id, mimeType, req.body);
+    res.status(201).json({ attachment: metadata });
+  } catch (error) { next(error); }
+});
+app.get('/api/sessions/:sessionId/attachments/:attachmentId', (req, res, next) => {
+  try {
+    const session = store.getSession(req.params.sessionId);
+    if (!session) { res.status(404).json({ error: '会话不存在或所在项目已移除' }); return; }
+    const attachment = attachments.get(session.id, req.params.attachmentId);
+    res.setHeader('Content-Type', attachment.mimeType);
+    res.setHeader('Content-Length', String(attachment.data.length));
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.end(attachment.data);
+  } catch (error) { next(error); }
+});
 app.use(express.json({ limit: '1mb' }));
 
 const toSessionSummary = (session: SessionRecord) => configuration.summary(session);
@@ -247,7 +274,7 @@ app.get('/api/sessions/:sessionId/messages', async (req, res, next) => {
     const page = session.engine === 'antigravity' || session.engine === 'codex' ? await new AgentHistory(session.id).page(limit, offset, before) : session.jsonlPath && fs.existsSync(session.jsonlPath)
       ? await readSessionMessagesPage(session.jsonlPath, session.id, limit, offset, before)
       : { messages: [], total: 0, hasMore: false, offset: 0 };
-    res.json({ ...page, run: runs.snapshot(session.id) });
+    res.json({ ...page, messages: attachments.decorateMessages(session.id, page.messages), run: runs.snapshot(session.id) });
   } catch (error) {
     next(error);
   }
@@ -323,6 +350,7 @@ app.delete('/api/sessions/:sessionId', async (req, res, next) => {
     const session = store.getSession(sessionId);
     await runtime.releaseSession(sessionId);
     if (session?.engine === 'antigravity' || session?.engine === 'codex') await fs.promises.rm(agentDirectory(sessionId), { recursive: true, force: true });
+    attachments.removeSession(sessionId);
     if (session?.jsonlPath) {
       const root = path.resolve(config.claudeConfigDir, 'projects');
       const transcriptPath = path.resolve(session.jsonlPath);

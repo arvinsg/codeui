@@ -74,6 +74,10 @@
 [data-theme="dark"] .code-block .hljs-title, [data-theme="dark"] .code-block .hljs-built_in, [data-theme="dark"] .code-block .hljs-type { color: #9cbede; }
 [data-theme="dark"] .code-block .hljs-number, [data-theme="dark"] .code-block .hljs-variable, [data-theme="dark"] .code-block .hljs-deletion { color: #d8b096; }
 .code-block code { font-family: inherit; }
+.mermaid-block pre { max-height: 420px; }
+.mermaid-diagram { max-width: 100%; overflow: auto; padding: 18px; background: var(--surface-soft); }
+.mermaid-diagram svg { display: block; min-width: 260px; max-width: 100%; height: auto; margin: 0 auto; }
+.mermaid-error { margin: 0; padding: 7px 11px; border-top: 1px solid var(--border-soft); color: var(--warning); font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
 .older-messages { display: flex; justify-content: center; margin-bottom: 20px; }
 .older-messages button { padding: 6px 12px; border: 1px solid var(--border-soft); border-radius: 16px; background: var(--surface); color: var(--text-secondary); font-size: 11px; }
 .older-messages button:hover:not(:disabled) { background: var(--hover); }
@@ -133,6 +137,7 @@
 
 .composer-seat { width: 100%; max-width: 812px; min-width: 0; margin: 0 auto; padding: 0 16px 8px; }
 .composer-card { min-width: 0; padding: 12px 12px 10px; border: 1px solid var(--border); border-radius: 20px; background: var(--surface-raised); box-shadow: 0 4px 22px rgba(24, 32, 26, .04); transition: border-color .15s, box-shadow .15s; }
+.composer-card.composer-dragging { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface-raised)); }
 .composer-card:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--border)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 7%, transparent), var(--shadow); }
 .composer-seat.hero { max-width: 780px; padding: 0; }
 .composer-seat.hero .composer-card textarea { min-height: 94px; }
@@ -140,6 +145,14 @@
 .composer-card textarea { display: block; width: 100%; min-height: 52px; max-height: 240px; padding: 5px 9px 2px; resize: none; overflow-y: auto; border: 0; background: transparent; color: var(--text); font-size: 15px; line-height: 24px; }
 .composer-card textarea::placeholder { color: var(--muted); }
 .composer-card textarea:focus-visible { outline: none; }
+.composer-attachments { display: flex; flex-wrap: wrap; gap: 7px; padding: 0 5px 9px; }
+.composer-attachment { position: relative; display: grid; grid-template-columns: 38px minmax(0, 1fr); align-items: center; gap: 7px; min-width: 150px; max-width: 240px; padding: 4px 25px 4px 4px; border: 1px solid var(--border-soft); border-radius: 9px; background: var(--surface-soft); }
+.composer-attachment img { width: 38px; height: 38px; border-radius: 6px; object-fit: cover; }
+.composer-attachment > span { min-width: 0; overflow: hidden; color: var(--text-secondary); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.composer-attachment-remove { position: absolute; top: 3px; right: 3px; display: flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--muted); }
+.composer-attachment-remove:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.composer-image-button { flex: none; color: var(--muted); }
+.composer-image-button:hover { color: var(--text); background: var(--hover); }
 .composer-seat.expanded .composer-card textarea { min-height: min(40dvh, 380px); max-height: min(55dvh, 560px); }
 .composer-send-actions { display: flex; flex: none; align-items: center; gap: 5px; }
 .composer-send-actions .icon-button { width: 30px; height: 30px; color: var(--muted); }
@@ -183,6 +196,10 @@
 .send-button.stop { background: var(--text-secondary); }
 .composer-hint { display: flex; justify-content: space-between; gap: 8px; padding: 8px 9px 0; color: var(--muted); font-size: 10px; }
 .composer-capability-note { margin: 6px 9px 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.composer-attachment-error { color: var(--danger); }
+.message-image { display: block; width: fit-content; max-width: min(100%, 620px); margin: 4px 0; overflow: hidden; border: 1px solid var(--border-soft); border-radius: 12px; background: var(--surface-soft); }
+.message-image img { display: block; max-width: 100%; max-height: 520px; object-fit: contain; }
+.message.user .message-image { max-width: min(100%, 420px); }
 .permission-panel { width: calc(100% - 32px); max-width: 780px; max-height: 42dvh; overflow-y: auto; margin: 0 auto 8px; padding: 13px 15px; border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border)); border-radius: 14px; background: var(--surface-raised); box-shadow: var(--shadow); }
 .question-custom { display: block; width: 100%; margin-top: 9px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 12px; }
 .run-error .button { display: block; margin-top: 10px; font-size: 12px; }

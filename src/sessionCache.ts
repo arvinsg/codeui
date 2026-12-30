@@ -20,7 +20,7 @@ export function boundPendingEvents(events: RunEvent[]): RunEvent[] {
 function messageBytes(message: DisplayMessage): number {
   const cached = sizes.get(message);
   if (cached !== undefined) return cached;
-  const size = 256 + message.blocks.reduce((total, block) => total + 128 + 2 * (block.kind === 'tool' ? JSON.stringify(block.input).length + (block.output?.length || 0) : block.text.length), 0);
+  const size = 256 + message.blocks.reduce((total, block) => total + 128 + 2 * (block.kind === 'tool' ? JSON.stringify(block.input).length + (block.output?.length || 0) : block.kind === 'image' ? block.attachmentId.length + block.mimeType.length : block.text.length), 0);
   sizes.set(message, size);
   return size;
 }

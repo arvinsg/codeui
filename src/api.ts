@@ -1,4 +1,4 @@
-import type { AgentCheck, ProfileInput, ModelProfile, DisplayMessage, Project, ProjectPreferences, PromptHistoryItem, RunSnapshot, SessionSummary, SessionPreferencesInput, SettingsInput, SettingsView } from '../shared/types';
+import type { AgentCheck, ProfileInput, ModelProfile, DisplayMessage, ImageAttachmentRef, Project, ProjectPreferences, PromptHistoryItem, RunSnapshot, SessionSummary, SessionPreferencesInput, SettingsInput, SettingsView } from '../shared/types';
 import { notifyAuthenticationRequired } from './auth-events';
 import type { InstanceIdentity } from '../shared/types';
 
@@ -28,6 +28,23 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  uploadAttachment: async (sessionId: string, file: File): Promise<ImageAttachmentRef> => {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+      method: 'POST',
+      body: file,
+      credentials: 'same-origin',
+      headers: { 'Content-Type': file.type, 'X-Arvin-Request': '1' },
+    });
+    if (response.status === 401) notifyAuthenticationRequired();
+    const body: unknown = await response.json().catch(() => null);
+    if (!response.ok || !body || typeof body !== 'object' || !('attachment' in body)) {
+      const message = body && typeof body === 'object' && 'error' in body && typeof body.error === 'string' ? body.error : `图片上传失败（${response.status}）`;
+      throw new Error(message);
+    }
+    const attachment = body.attachment as ImageAttachmentRef;
+    return { id: attachment.id, mimeType: attachment.mimeType };
+  },
+  attachmentUrl: (sessionId: string, attachmentId: string) => `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`,
   projectFiles: (projectId: string, query: string, signal: AbortSignal) => request<import('../shared/types').ProjectSearch>(`/api/projects/${encodeURIComponent(projectId)}/files?q=${encodeURIComponent(query)}`, { signal }),
   projectCommands: (projectId: string, profile: string, signal: AbortSignal) => request<import('../shared/types').CommandCatalog>(`/api/projects/${encodeURIComponent(projectId)}/commands?profile=${encodeURIComponent(profile)}`, { signal }),
   authStatus: () => request<AuthStatus>('/api/auth/status', { signal: AbortSignal.timeout(8000) }),
