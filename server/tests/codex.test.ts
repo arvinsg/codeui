@@ -184,6 +184,8 @@ describe('Codex native App Server integration', () => {
     expect(records()[0]).toMatchObject({ inheritedThread: false, gatewayKey: true });
     expect(JSON.stringify(records())).not.toContain('private-test-key');
     expect(JSON.stringify(records()[0].args)).toContain('wire_api');
+    expect(JSON.stringify(records()[0].args)).not.toContain('request_max_retries');
+    expect(JSON.stringify(records()[0].args)).not.toContain('stream_max_retries');
     expect(JSON.stringify(configuration.profiles())).not.toContain('private-test-key');
   });
 

@@ -28,7 +28,7 @@ export function codexPolicy(mode: PermissionMode) {
 function overrides(profile: PreparedProfile): CodexObject {
   const base = profile.env.OPENAI_BASE_URL;
   return {
-    ...(base ? { model_provider: 'arvin_gateway', 'model_providers.arvin_gateway': { name: 'Arvin gateway', base_url: base.replace(/\/$/, ''), env_key: 'ARVIN_CODEX_API_KEY', wire_api: 'responses', requires_openai_auth: false, request_max_retries: 0, stream_max_retries: 0 } } : {}),
+    ...(base ? { model_provider: 'arvin_gateway', 'model_providers.arvin_gateway': { name: 'Arvin gateway', base_url: base.replace(/\/$/, ''), env_key: 'ARVIN_CODEX_API_KEY', wire_api: 'responses', requires_openai_auth: false } } : {}),
     ...(profile.env.CODEX_MODEL ? { model: profile.env.CODEX_MODEL } : {}),
   };
 }
