@@ -31,4 +31,14 @@ describe('AttachmentStore', () => {
     expect(() => store.create('session-1', 'image/jpeg', png)).toThrow('格式不匹配');
     expect(() => store.resolve('session-2', [{ id: image.id, mimeType: 'image/png' }])).toThrow();
   });
+
+  it('copies attachments to a forked session without retaining the source session identity', () => {
+    const root = fs.mkdtempSync(path.join(tmpdir(), 'arvin-attachments-')); directories.push(root);
+    const store = new AttachmentStore(root);
+    const image = store.create('session-1', 'image/png', png);
+    store.bindMessage([store.get('session-1', image.id)], 'message-1');
+    store.copyTo('session-1', 'session-2');
+    expect(store.get('session-2', image.id).data).toEqual(png);
+    expect(store.decorateMessages('session-2', [{ id: 'message-1', sessionId: 'session-2', role: 'user', createdAt: '', blocks: [] }])[0].blocks).toMatchObject([{ kind: 'image', attachmentId: image.id }]);
+  });
 });

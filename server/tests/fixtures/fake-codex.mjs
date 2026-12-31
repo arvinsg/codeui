@@ -44,6 +44,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     reply(id, { thread: { id: threadId }, model: params.model === 'mismatch-model' ? 'another-model' : params.model || 'configured-model' });
     return;
   }
+  if (method === 'thread/fork') {
+    const sourceThreadId = params.threadId;
+    threadId = randomUUID();
+    reply(id, { thread: { id: threadId, sessionId: sourceThreadId, forkedFromId: sourceThreadId }, model: params.model || 'configured-model' });
+    return;
+  }
   if (method === 'turn/interrupt') { reply(id, {}); end('interrupted'); return; }
   if (method !== 'turn/start') { write({ id, error: { code: -32601, message: 'unknown method' } }); return; }
   activeTurn = randomUUID();

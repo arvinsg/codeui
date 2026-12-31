@@ -309,9 +309,15 @@ app.post('/api/sessions/:sessionId/fork', async (req, res, next) => {
       return;
     }
     if (source.engine === 'antigravity') { res.status(409).json({ error: 'Antigravity 暂不支持原生会话分支，请新建对话；不会伪造上下文' }); return; }
-    if (source.engine === 'codex') { res.status(409).json({ error: 'Codex 暂不支持在 WebUI 创建原生会话分支，请新建对话' }); return; }
     if (runs.isBusy(source.id)) {
       res.status(409).json({ error: '当前会话正在运行或处理中，请稍后再 Fork' });
+      return;
+    }
+    if (source.engine === 'codex') {
+      release = runs.reserveIdleSession(source.id);
+      const title = `${source.title} · 分支`;
+      const session = await runtime.forkCodexSession(source, title);
+      res.status(201).json({ session: toSessionSummary(session) });
       return;
     }
     if (!source.jsonlPath) {

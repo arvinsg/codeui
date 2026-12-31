@@ -77,8 +77,14 @@ describe('HTTP and WebSocket boundaries', () => {
       const exported = await fetch(`${origin}/api/sessions/${created.session.id}/export`);
       expect(exported.status).toBe(200);
       expect(await exported.text()).toContain('Codex: tools');
-      expect((await fetch(`${origin}/api/sessions/${created.session.id}/fork`, { method: 'POST', headers, body: '{}' })).status).toBe(409);
+      const forkedResponse = await fetch(`${origin}/api/sessions/${created.session.id}/fork`, { method: 'POST', headers, body: '{}' });
+      expect(forkedResponse.status).toBe(201);
+      const forked = await forkedResponse.json() as { session: SessionSummary };
+      expect(forked.session).toMatchObject({ engine: 'codex', title: 'wait · 分支', hasTranscript: true });
+      const forkedHistory = await fetch(`${origin}/api/sessions/${forked.session.id}/messages`).then(response => response.json()) as { messages: Array<{ role: string }> };
+      expect(forkedHistory.messages.filter(message => message.role === 'user').length).toBeGreaterThan(0);
       expect((await fetch(`${origin}/api/sessions/${created.session.id}`, { method: 'DELETE', headers })).status).toBe(200);
+      expect((await fetch(`${origin}/api/sessions/${forked.session.id}`, { method: 'DELETE', headers })).status).toBe(200);
       await expect(readFile(path.join(directory, 'agents', created.session.id, 'messages.jsonl'))).rejects.toThrow();
     } finally {
       socket.close();

@@ -28,7 +28,7 @@ export function codexPolicy(mode: PermissionMode) {
 function overrides(profile: PreparedProfile): CodexObject {
   const base = profile.env.OPENAI_BASE_URL;
   return {
-    ...(base ? { model_provider: 'arvin_gateway', 'model_providers.arvin_gateway': { name: 'Arvin gateway', base_url: base.replace(/\/$/, ''), env_key: 'ARVIN_CODEX_API_KEY', wire_api: 'responses', requires_openai_auth: false, request_max_retries: 0, stream_max_retries: 0 } } : {}),
+    ...(base ? { model_provider: 'arvin_gateway', 'model_providers.arvin_gateway': { name: 'Arvin gateway', base_url: base.replace(/\/$/, ''), env_key: 'ARVIN_CODEX_API_KEY', wire_api: 'responses', requires_openai_auth: false } } : {}),
     ...(profile.env.CODEX_MODEL ? { model: profile.env.CODEX_MODEL } : {}),
   };
 }
@@ -70,6 +70,19 @@ export async function checkCodex(profile: PreparedProfile): Promise<AgentCheck> 
 
 export class CodexAgents {
   private readonly connections = new Map<string, Connection>();
+
+  async fork(session: SessionRecord, settings: AgentSettings & PreparedProfile): Promise<string> {
+    if (!session.cliSessionId) throw new Error('Codex 原生会话 ID 缺失，无法创建分支');
+    const client = spawnClient(settings, session.projectPath, () => {}, async () => { throw new Error('Codex 分支操作不支持工具请求'); });
+    try {
+      await initialize(client);
+      const result = await client.call('thread/fork', { threadId: session.cliSessionId, excludeTurns: true });
+      const nativeId = result.thread?.id;
+      if (typeof nativeId !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(nativeId) || nativeId === session.cliSessionId) throw new Error('Codex 未返回有效的分支会话 ID；未创建替代会话');
+      if (settings.env.CODEX_MODEL && result.model && result.model !== settings.env.CODEX_MODEL) throw new Error('Codex 分支未使用指定模型，已取消创建；不会自动替换模型');
+      return nativeId;
+    } finally { await client.close(); }
+  }
 
   async release(sessionId: string): Promise<void> {
     const connection = this.connections.get(sessionId);
@@ -130,7 +143,7 @@ export class CodexAgents {
       const policy = codexPolicy(settings.permissionMode);
       const threadParams = { cwd: session.projectPath, ...policy, ...(settings.env.CODEX_MODEL ? { model: settings.env.CODEX_MODEL } : {}), config: overrides(settings) };
       if (!connection.threadId) {
-        const result = await client.call(session.cliSessionId ? 'thread/resume' : 'thread/start', { ...threadParams, ...(session.cliSessionId ? { threadId: session.cliSessionId } : {}) });
+        const result = await client.call(session.cliSessionId ? 'thread/resume' : 'thread/start', { ...threadParams, ...(session.cliSessionId ? { threadId: session.cliSessionId, excludeTurns: true } : {}) });
         const nativeId = result.thread?.id;
         if (typeof nativeId !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(nativeId) || (session.cliSessionId && nativeId !== session.cliSessionId)) throw new Error('Codex 原生会话 ID 无效或续聊不匹配；未新建会话替代上下文');
         if (settings.env.CODEX_MODEL && result.model !== settings.env.CODEX_MODEL) throw new Error('Codex 未使用指定模型，已取消发送；不会自动替换模型');

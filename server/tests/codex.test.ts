@@ -83,8 +83,23 @@ describe('Codex native App Server integration', () => {
     const next = new AgentRuntime(restored, registry, configuration); runtimes.push(next);
     next.execute({ sessionId: session.id, text: 'third' });
     expect((await waitFinished(registry, session.id)).success).toBe(true);
-    expect(records().find(entry => entry.method === 'thread/resume').params.threadId).toBe(nativeId);
+    expect(records().find(entry => entry.method === 'thread/resume').params).toMatchObject({ threadId: nativeId, excludeTurns: true });
     expect((await new AgentHistory(session.id).page(100, 0)).messages.filter(message => message.role === 'user')).toHaveLength(3);
+  });
+
+  it('forks a native thread without replaying the full history', async () => {
+    const { runtime, registry, store, session } = setup();
+    runtime.execute({ sessionId: session.id, text: 'first' });
+    await waitFinished(registry, session.id);
+    const source = store.getSession(session.id)!;
+    const forked = await runtime.forkCodexSession(source, '分支');
+    const forkedId = forked.id;
+    expect(forked).toMatchObject({ engine: 'codex', title: '分支', cliSessionId: expect.any(String) });
+    expect(forked.cliSessionId).not.toBe(source.cliSessionId);
+    expect(records().find(entry => entry.method === 'thread/fork').params).toMatchObject({ threadId: source.cliSessionId, excludeTurns: true });
+    const sourceHistory = await new AgentHistory(session.id).page(100, 0);
+    const forkedHistory = await new AgentHistory(forkedId).page(100, 0);
+    expect(forkedHistory.messages).toEqual(sourceHistory.messages.map(message => ({ ...message, sessionId: forkedId })));
   });
 
   it('accepts notifications received before the turn/start acknowledgement', async () => {
@@ -169,6 +184,8 @@ describe('Codex native App Server integration', () => {
     expect(records()[0]).toMatchObject({ inheritedThread: false, gatewayKey: true });
     expect(JSON.stringify(records())).not.toContain('private-test-key');
     expect(JSON.stringify(records()[0].args)).toContain('wire_api');
+    expect(JSON.stringify(records()[0].args)).not.toContain('request_max_retries');
+    expect(JSON.stringify(records()[0].args)).not.toContain('stream_max_retries');
     expect(JSON.stringify(configuration.profiles())).not.toContain('private-test-key');
   });
 
